@@ -13,34 +13,19 @@ dialogs:
 messages:
   adopt6e_status:
     adopt0c: |-
-      Current status: **⏻ base created**
-
-      Choose the "Copy startup code" step, above, to generate a startup code, then follow
-      the subsequent steps.
+      **Current status:** ⏻ base created; choose the "Copy startup code" step, above,
+      to generate a startup code, then follow the subsequent steps
     adopt5a: |-
-      Current status: **⌛ startup code created**
-
-      Waiting for the base router to start connecting. If you have saved the startup
-      code and rebooted the router, keep this page open and wait up to 5 minutes
-      for the base router to reboot, install software, and connect to the hub. As long
-      as you are connected to the internet, the above status will update automatically.
-
-      If the router has not connected after 5 minutes, open "If the router has not
-      connected" below.
+      **Current status:** ⌛ startup code created; waiting for the base router to
+      start connecting
     adopt6c: |-
-      Current status: **⌛ base router has contacted the hub**
-
-      Waiting for the router to finish connecting. Keep this page open. As long
-      as you are connected to the internet, the above status will update automatically.
-
-      If the router has not connected after 5 minutes, open "If the router has not
-      connected" below.
+      **Current status:** ⌛ base router has contacted the hub; waiting for the router to
+      finish connecting
     adopt6e: |-
-      Current status: **✅ base router has connected**
-
-      Your base router has connected to the BitBurrow hub. Choose "Next", below.
+      **Current status:** ✅ base router has connected; your base router has connected to
+      the BitBurrow hub; choose "Next", below
     missing: |-
-      This base router could not be found.
+      **Current status:** base could not be found
 steps:
 - path: ''
   title: Before you start
@@ -193,7 +178,7 @@ steps:
     md: |-
       If the startup code has expired or cannot be displayed, choose
       **Regenerate code now** and copy the new block. If the box says the code has
-      been used or processed, check "Wait for router to connect" before generating
+      been used or processed, check "Reboot the router" before generating
       another one.
   id: adopt5c
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next
@@ -209,15 +194,12 @@ steps:
   md: |-
     1. On the router admin tab, choose **System** → **Reboot** → **Perform reboot**.
     1. Switch back to this BitBurrow tab.
-    1. Wait a few minutes for the base router to reboot.
+    1. Wait up to 5 minutes for the base router to reboot. The base router's WiFi will
+       disconnect temporarily. While waiting, your device can use any working internet
+       connection, including the existing router's WiFi.
+    1. If the router has not connected after 5 minutes, open "If the router has not
+      connected" below.
 
-    The base router's WiFi will disconnect temporarily. While watching the status,
-    your device can use any working internet connection, including the existing
-    router's WiFi.
-  id: adopt5i
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next
-  title: Wait for router to connect
-  md: |-
     {{ label(id='adopt6e_status', text='') }}
   help:
     title: If the router has not connected
@@ -240,7 +222,7 @@ steps:
          5 minutes for it to power up.
       1. Factory reset the base router; see instructions under "Sign in to the base router".
   id: adopt6e
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next
   title: Choose an external access method
   md: |-
     Choose how you want to enable trusted devices elsewhere on the internet to connect
@@ -252,19 +234,19 @@ steps:
       primary router.
     * ( ) **Skip**: Don't enable other devices to connect at this time.
   id: inbound_udp_method
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/UPnP
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/UPnP
   title: Work-in-progress
   md: Work in progress ...
   id: inbound_udp_upnp
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Manual
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Manual
   title: Work-in-progress
   md: Work in progress ...
   id: inbound_udp_manual
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Swap routers
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Swap routers
   title: Work-in-progress
   md: Work in progress ...
   id: inbound_udp_public_ip
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Skip
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Skip
   title: Work-in-progress
   md: Work in progress ...
   id: inbound_udp_skip
