@@ -368,7 +368,7 @@ def test_adopt_code_view_does_not_issue_a_token(adopt_browser):
     before = adoption_state(adopt_browser)
     response = post_adopt_code(adopt_browser, 'view')
     assert response.status_code == 200
-    assert response.text == '(unable to display)'
+    assert response.json() == {'code': '(unable to display)', 'ott_id': None}
     assert response.headers['cache-control'] == 'no-store'
     assert adoption_state(adopt_browser) == before
     assert before == ({'aaaa': None, 'bbbb': None}, {})
@@ -379,16 +379,17 @@ def test_adopt_code_issue_reuses_the_existing_token(adopt_browser):
     first = post_adopt_code(adopt_browser, 'issue')
     assert first.status_code == 200
     assert first.headers['cache-control'] == 'no-store'
-    assert 'https://hub.example.org' in first.text
+    assert 'https://hub.example.org' in first.json()['code']
     bases, tokens = adoption_state(adopt_browser)
     token_id = bases['aaaa']
     assert token_id is not None
+    assert first.json()['ott_id'] == token_id
     assert set(tokens) == {token_id}
     assert tokens[token_id][0] == db.LoginSessionKind.BASE_OTT
     for action in ('view', 'issue'):
         response = post_adopt_code(adopt_browser, action)
         assert response.status_code == 200
-        assert response.text == first.text
+        assert response.json() == {'code': first.json()['code'], 'ott_id': token_id}
         assert response.headers['cache-control'] == 'no-store'
         assert adoption_state(adopt_browser) == (bases, tokens)
 
@@ -400,19 +401,24 @@ def test_adopt_code_regenerate_revokes_the_previous_token(adopt_browser):
     old_bases, old_tokens = adoption_state(adopt_browser)
     old_id = old_bases['aaaa']
     assert old_id is not None
+    assert first.json()['ott_id'] == old_id
     assert old_tokens[old_id][0] == db.LoginSessionKind.BASE_OTT
     regenerated = post_adopt_code(adopt_browser, 'regenerate')
     assert regenerated.status_code == 200
     assert regenerated.headers['cache-control'] == 'no-store'
-    assert regenerated.text != first.text
+    assert regenerated.json()['code'] != first.json()['code']
     bases, tokens = adoption_state(adopt_browser)
     new_id = bases['aaaa']
     assert new_id is not None and new_id != old_id
+    assert regenerated.json()['ott_id'] == new_id
     assert set(tokens) == {old_id, new_id}
     assert tokens[old_id] == (db.LoginSessionKind.TRASH, old_tokens[old_id][1])
     assert tokens[new_id][0] == db.LoginSessionKind.BASE_OTT
     assert tokens[new_id][1] != old_tokens[old_id][1]
-    assert post_adopt_code(adopt_browser, 'view').text == regenerated.text
+    assert post_adopt_code(adopt_browser, 'view').json() == {
+        'code': regenerated.json()['code'],
+        'ott_id': new_id,
+    }
     assert adoption_state(adopt_browser) == (bases, tokens)
 
 

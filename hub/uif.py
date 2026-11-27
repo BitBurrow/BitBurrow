@@ -80,12 +80,29 @@ def prefix_content_urls(content: str, base_path: str = '/') -> str:
     return lxml.html.tostring(element, encoding='unicode')[5:-6]  # remove the temporary div wrapper
 
 
-def markdown(content: str):
+def unwrap_markdown_paragraph(content: str) -> str:
+    """Remove the wrapper only when the HTML contains a single paragraph."""
+    fragment = lxml.html.fragment_fromstring(content, create_parent='div')
+    if (
+        len(fragment) == 1
+        and fragment[0].tag == 'p'
+        and not (fragment.text or '').strip()
+        and not (fragment[0].tail or '').strip()
+    ):
+        fragment[0].tail = None
+        fragment[0].drop_tag()
+        return lxml.html.tostring(fragment, encoding='unicode')[5:-6]
+    return content
+
+
+def markdown(content: str, inline=True):
     """Call ui.markdown() while fixing URLs in markdown for site_code."""
     request = ui.context.client.request
     base_path = request.url.path.removeprefix(request.scope.get('root_path', '')) or '/'
     # the callback rewrites URLs; retain NiceGUI's client-side HTML sanitization too
-    s = lambda rendered: prefix_content_urls(rendered, base_path)
+    s = lambda rendered: prefix_content_urls(
+        unwrap_markdown_paragraph(rendered) if inline else rendered, base_path
+    )
     return ui.markdown(content, sanitize=s).props('sanitize')
 
 
@@ -294,8 +311,8 @@ def input(
     return obj
 
 
-def label(text: str, align='left'):
-    return markdown(text).classes(f'w-full text-{align} max-w-xl')
+def label(text: str, align='left', inline=True):
+    return markdown(text, inline=inline).classes(f'w-full text-{align} max-w-xl')
 
 
 def headline(text: str, align='center'):
@@ -407,9 +424,29 @@ def split_at_ctags(text: str) -> list[str]:
     return ctags
 
 
-def render_markdown_with_ctags(md: str, idelem: dict[str, object], within=None):
+def render_markdown_with_ctags(md: str, idelem: dict[str, object], within=None, inline=False):
+    if not inline and '{{ label(' in md:
+        paragraphs = re.split(r'(\n[ \t]*\n)', md)
+        for i in range(0, len(paragraphs), 2):
+            parts = split_at_ctags(paragraphs[i])
+            tags = [part for part in parts if part.startswith('{{ ')]
+            if not tags or any(not tag.startswith('{{ label(') for tag in tags):
+                continue
+            if not any(part.strip() for part in parts if not part.startswith('{{ ')):
+                continue  # a standalone label keeps its block layout
+            render_markdown_with_ctags(''.join(paragraphs[:i]), idelem, within)
+            with within or ui.context.slot:
+                paragraph = ui.element('div').classes('w-full')
+            render_markdown_with_ctags(paragraphs[i], idelem, paragraph, inline=True)
+            render_markdown_with_ctags(''.join(paragraphs[i + 1 :]), idelem, within)
+            return
     splits = split_at_ctags(md)
     for split in splits:
+        obj = None
+        obj_inline = inline
+        if inline and split[:1].isspace():
+            with within or ui.context.slot:
+                ui.label(' ').classes('inline')
         if split.startswith('{{ '):
             # parse ctag, e.g. 'image(source="abc.png", width="50%")'
             m = re.fullmatch(r'\s*([^\d\W]\w*)\(([^\)]*)\)\s*', split[3:-3])
@@ -424,6 +461,8 @@ def render_markdown_with_ctags(md: str, idelem: dict[str, object], within=None):
             id = params.get('id', None)
             if id:
                 del params['id']  # don't pass to element
+            if inline and m.group(1) == 'label':
+                obj_inline = params.setdefault('inline', True)
             try:
                 if within:
                     with within:
@@ -439,11 +478,16 @@ def render_markdown_with_ctags(md: str, idelem: dict[str, object], within=None):
             if split_bare:  # avoid extra vertical space between elements
                 if within:
                     with within:
-                        obj = markdown(split_bare)
+                        obj = markdown(split_bare, inline=inline)
                 else:
-                    obj = markdown(split_bare)
+                    obj = markdown(split_bare, inline=inline)
                 for id in re.findall(r'\[[^]]+\]\(#([a-zA-Z_]\w*)\)', split_bare):
                     idelem[id] = obj  # allow callbacks on inline Markdown links
+        if obj_inline and obj is not None:
+            obj.classes('inline', remove='w-full max-w-xl')
+            if split[-1:].isspace():
+                with within or ui.context.slot:
+                    ui.label(' ').classes('inline')
 
 
 def render_expansion(title_md: str, within=None):

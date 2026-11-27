@@ -35,6 +35,7 @@ logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, 
 active_long_polls = 0
 active_long_polls_lock = asyncio.Lock()
 base_adoption_changed = nicegui.Event[int]()  # the API and UI must run in the same worker process
+adopt5c_code_time_left = nicegui.Event[int]()
 
 adopt5l_route = '/5l/{subd}'  # download adopt5p.sh  (list of adopt stages in class Base())
 log_err_route = '/er/{subd}'  # errors from base router

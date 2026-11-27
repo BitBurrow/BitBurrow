@@ -383,6 +383,11 @@ def log_out(lsid: int) -> None:
             logger.warning(f"B22609 LoginSession {lsid} has gone AWOL")
 
 
+def get_login_session_by_id(lsid: int) -> LoginSession | None:
+    with Session(engine) as session:
+        return session.get(LoginSession, lsid)
+
+
 def iter_get_login_session_by_account_id(aid: int | None):
     """Yield each login_session for account aid."""
     with Session(engine) as session:
@@ -2101,12 +2106,15 @@ def delete_base(id: int) -> None:
         session.commit()
 
 
-def get_adopt5c_code(base_id, api_path: str, action: str, ip: str = "(unknown)") -> str:
-    """Return a shell script, e.g. for /etc/rc.local, to begin adopting a BitBurrow base router"""
+def get_adopt5c_code(
+    base_id, api_path: str, action: str, ip: str = "(unknown)"
+) -> tuple[str, int | None]:
+    """Return startup code and its OTT ID, or a status message and None."""
     if not hasattr(get_adopt5c_code, 'cache'):
         get_adopt5c_code.cache = dict()
         get_adopt5c_code.cache_lock = threading.Lock()
     now = DateTime.now(TimeZone.utc)
+    # return the code and its OTT ID together while this lock prevents regeneration
     with get_adopt5c_code.cache_lock:
         for cached_base_id, (expires_at, _) in list(get_adopt5c_code.cache.items()):
             if expires_at <= now:
@@ -2138,7 +2146,7 @@ def get_adopt5c_code(base_id, api_path: str, action: str, ip: str = "(unknown)")
                     hours=1
                 )  # cache expires after 60 minutes and is purged on access
                 get_adopt5c_code.cache[base_id] = (now + cache_ttl, value)
-                return value
+                return value, lsid
 
             if action == 'regenerate':  # create a new OTT no matter what
                 get_adopt5c_code.cache.pop(base_id, None)
@@ -2160,26 +2168,26 @@ def get_adopt5c_code(base_id, api_path: str, action: str, ip: str = "(unknown)")
                 else:  # OTT exists
                     if ls.valid_until.replace(tzinfo=TimeZone.utc) <= now:
                         if base.adopt_state() >= 'adopt6c':
-                            # unlikely or impossible to get here, but it's fine
-                            return "(code has already been processed)"
+                            # e.g. a regenerated OTT that has expired
+                            return "(code has already been processed)", None
                         else:
-                            return "(code has expired)"
+                            return "(code has expired)", None
                     # valid OTT exists
                     assert ls.kind == LoginSessionKind.BASE_OTT
                     cached = get_adopt5c_code.cache.get(base_id)
                     if cached is None:
                         logger.warning(f"B21159 base {base.subd} cached OTT lost; hub restarted?")
-                        return "(unable to display)"
+                        return "(unable to display)", None
                     else:
                         expires_at, value = cached  # expires_at was checked above
-                        return value
+                        return value, ls.id
             # no OTT
             if base.adopt_state() >= 'adopt6c':  # OTT does not exist, but base is adopted
-                return "(code has been used and accepted)"
+                return "(code has been used and accepted)", None
             if action == 'issue' or action == 'regenerate':
                 return create_new_ott()
             else:
-                return "(unable to display)"
+                return "(unable to display)", None
 
 
 def store_adopt6c_pubkey(base_id, auth_pubkey: str):

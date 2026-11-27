@@ -5,7 +5,7 @@ import fastapi
 import json
 import logging
 import urllib.parse
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse
 from nicegui import app, ui, Client
 import hub.api as api
 import hub.uif as uif
@@ -339,7 +339,7 @@ def home(client: Client):
 
 
 @app.post('/setup/{subd}/adopt5c_code', dependencies=[fastapi.Depends(csrf.require_same_origin)])
-async def setup_adopt5c_code(request: fastapi.Request, subd: str, action: str) -> PlainTextResponse:
+async def setup_adopt5c_code(request: fastapi.Request, subd: str, action: str) -> JSONResponse:
     # CSRF protection for the adopt5c_code without adding it around the entire '/setup' page
     token = request.cookies.get(auth.cookie_name('session'))
     try:
@@ -352,10 +352,10 @@ async def setup_adopt5c_code(request: fastapi.Request, subd: str, action: str) -
         if base is None:
             raise fastapi.HTTPException(404, "This base router could not be found.")
         ip = request.client.host if request.client else "(unknown)"
-        code = db.get_adopt5c_code(base.id, api.adopt5l_route, action=action, ip=ip)
+        code, ott_id = db.get_adopt5c_code(base.id, api.adopt5l_route, action=action, ip=ip)
     if action != 'view':
         api.base_adoption_changed.emit(base.id)
-    return PlainTextResponse(code, headers={'Cache-Control': 'no-store'})
+    return JSONResponse({'code': code, 'ott_id': ott_id}, headers={'Cache-Control': 'no-store'})
 
 
 @ui.page('/setup/{subd}')
@@ -517,29 +517,38 @@ def setup(client: Client, subd: str):
     uif.render_header(is_logged_in=True)
     idelem = uif.render_content(sections)
     adopt5c_code_obj = None
+    adopt5c_code_ott_id = None
+    adopt5c_code_time_label = None
     adopt6e_label = None
     adopt5c_code_lock = asyncio.Lock()
     adopt5c_code_url = f'{conf.get('frontend.site_code')}/setup/{base.subd}/adopt5c_code'
     restoring_step = True  # True→rebuilding, use 'view'; False→stepper is built, use 'issue'
 
     async def load_adopt5c_code(obj, action):
-        # serialize reads, rotations so a late response cannot display a revoked code
+        nonlocal adopt5c_code_ott_id
+        # serialize this page's reads and rotations; refresh checks for cross-tab revocation
         async with adopt5c_code_lock:
             if obj.is_deleted:
                 return
+            adopt5c_code_ott_id = None
             url = json.dumps(f'{adopt5c_code_url}?action={action}')
             try:
-                code = await client.run_javascript(  # calls setup_adopt5c_code()
+                result = await client.run_javascript(  # calls setup_adopt5c_code()
                     f'''fetch({url}, {{
                         method: 'POST', mode: 'same-origin',
                         credentials: 'same-origin', redirect: 'error'
-                    }}).then(r => r.ok ? r.text() : null).catch(() => null)''',
+                    }}).then(r => r.ok ? r.json() : null).catch(() => null)''',
                     timeout=10,
                 )
             except TimeoutError:
-                code = None
+                result = None
             if not obj.is_deleted:
+                code = result['code'] if result is not None else None
+                adopt5c_code_ott_id = result['ott_id'] if result is not None else None
                 obj.set_content(code or "(unable to display)")
+                if code is not None:
+                    adopt5c_code_timer.active = True
+                api.adopt5c_code_time_left.emit(base.id)
 
     def set_adopt5c_code(obj):
         nonlocal adopt5c_code_obj
@@ -549,6 +558,38 @@ def setup(client: Client, subd: str):
         # existing "Regenerate" link can recover a missing one
         action = 'view' if restoring_step else 'issue'
         ui.timer(0, lambda: load_adopt5c_code(obj, action), once=True)
+
+    def set_adopt5c_code_time_label(obj):
+        nonlocal adopt5c_code_time_label
+        adopt5c_code_time_label = obj
+
+    def on_adopt5c_code_time_refresh(changed_base_id):
+        obj = adopt5c_code_time_label
+        if obj is None or obj.is_deleted or changed_base_id != base.id:
+            return
+        text = "This code is no longer valid."
+        with db.base_by_subd(subd, aid) as current_base:
+            if current_base is not None:
+                ls = (
+                    db.get_login_session_by_id(adopt5c_code_ott_id)
+                    if adopt5c_code_ott_id is not None
+                    and current_base.ott_id == adopt5c_code_ott_id
+                    else None
+                )
+                if current_base.adopt_state() == 'adopt6e':
+                    text = "The code has been used and accepted."
+                elif adopt5c_code_ott_id is not None and current_base.ott_id != adopt5c_code_ott_id:
+                    if adopt5c_code_obj is not None and not adopt5c_code_obj.is_deleted:
+                        adopt5c_code_obj.set_content("(code has been replaced)")
+                elif ls is not None and ls.kind == db.LoginSessionKind.BASE_OTT:
+                    remaining = ls.valid_until.replace(tzinfo=TimeZone.utc) - DateTime.now(
+                        TimeZone.utc
+                    )
+                    if remaining.total_seconds() > 0:
+                        # A still-valid code must not round down to zero seconds.
+                        duration = uif.human_duration(max(remaining, TimeDelta(seconds=1)))
+                        text = f"This code is valid for {duration}."
+        obj.set_content(f'**{text}**')
 
     async def on_regenerate_adopt5c_code():
         obj = adopt5c_code_obj
@@ -590,10 +631,16 @@ def setup(client: Client, subd: str):
     idelem_lambdas = {
         'base_name': set_base_name,
         'adopt5c_code': set_adopt5c_code,
+        'adopt5c_code_time': set_adopt5c_code_time_label,
         'adopt6e_status': set_adopt6e_label,
     }
     # subscribe before reading, so a ping during page creation cannot be missed
     api.base_adoption_changed.subscribe(on_adopt6e_status_refresh)
+    api.base_adoption_changed.subscribe(on_adopt5c_code_time_refresh)
+    api.adopt5c_code_time_left.subscribe(on_adopt5c_code_time_refresh)
+    adopt5c_code_timer = ui.timer(
+        10, lambda: api.adopt5c_code_time_left.emit(base.id), active=False
+    )
     with ui.footer(fixed=True, bordered=True).classes('p-0').style(
         'background-color: var(--app-bg); color: inherit; '
         'padding-bottom: env(safe-area-inset-bottom);'
