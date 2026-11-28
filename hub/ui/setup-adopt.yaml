@@ -16,11 +16,11 @@ messages:
       **Current status:** ⏻ base created; choose the "Copy startup code" step, above,
       to generate a startup code, then follow the subsequent steps
     adopt5a: |-
-      **Current status:** ⌛ startup code created; waiting for the base router to
-      start connecting
+      **Current status:** <span class="spinner6e">{spinner}</span> startup code
+      created; waiting for the base router to start connecting
     adopt6c: |-
-      **Current status:** ⌛ base router has contacted the hub; waiting for the router to
-      finish connecting
+      **Current status:** <span class="spinner6e">{spinner}</span> base router has
+      contacted the hub; waiting for the router to finish connecting
     adopt6e: |-
       **Current status:** ✅ base router has connected; your base router has connected to
       the BitBurrow hub; choose "Next", below
@@ -196,7 +196,8 @@ steps:
     1. Switch back to this BitBurrow tab.
     1. Wait up to 5 minutes for the base router to reboot. The base router's WiFi will
        disconnect temporarily. While waiting, your device can use any working internet
-       connection, including the existing router's WiFi.
+       connection, including the existing router's WiFi. Changing dots after
+       'current status' below show you are connected to the BitBurrow hub.
     1. If the router has not connected after 5 minutes, open "If the router has not
       connected" below.
 
@@ -207,9 +208,9 @@ steps:
       If the router has not connected within about 5 minutes after choosing
       **Perform reboot**, try these, preferably in this order:
 
-      1. Check that your device can still reach the internet. If the count-up timer
-         above is counting, your device is connected. If it is not, restore your 
-         device's internet connection before proceeding, e.g. by checking your WiFi
+      1. Check that your device can still reach the internet. Changing dots after
+         'current status', above, show you are connected. If the connection is lost,
+         restore your device's internet before proceeding, e.g. by checking your WiFi
          or cellular connection.
       1. Check that the base router has power and internet. One way to do this is to
          reconnect your device to the base router's WiFi and confirm that internet works.

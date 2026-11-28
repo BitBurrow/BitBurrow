@@ -337,6 +337,21 @@ def home(client: Client):
 ### page: /setup
 ###
 
+adopt6e_frames = '⠃⠆⠒⠰⠤⠆⠇⠖⠲⠴⠦⠇'
+adopt6e_frame = 0
+adopt6e_watchers = dict()
+
+
+def refresh_adoption_animations():
+    global adopt6e_frame
+    adopt6e_frame = (adopt6e_frame + 1) % len(adopt6e_frames)
+    # one timer and one emission per base, even with several setup tabs open
+    for base_id in {bid for bid, visible in adopt6e_watchers.values() if visible()}:
+        api.base_adoption_changed.emit(base_id)
+
+
+app.timer(1, refresh_adoption_animations, immediate=False)  # annimation change every 1 second
+
 
 @app.post('/setup/{subd}/adopt5c_code', dependencies=[fastapi.Depends(csrf.require_same_origin)])
 async def setup_adopt5c_code(request: fastapi.Request, subd: str, action: str) -> JSONResponse:
@@ -520,6 +535,7 @@ def setup(client: Client, subd: str):
     adopt5c_code_ott_id = None
     adopt5c_code_time_label = None
     adopt6e_label = None
+    adopt6e_state = None
     adopt5c_code_lock = asyncio.Lock()
     adopt5c_code_url = f'{conf.get('frontend.site_code')}/setup/{base.subd}/adopt5c_code'
     restoring_step = True  # True→rebuilding, use 'view'; False→stepper is built, use 'issue'
@@ -620,14 +636,48 @@ def setup(client: Client, subd: str):
             on_adopt6e_status_refresh(base.id)
 
     def on_adopt6e_status_refresh(changed_base_id):
+        nonlocal adopt6e_state
         obj = adopt6e_label
         if obj is None or obj.is_deleted or changed_base_id != base.id:
             return
         with db.base_by_subd(subd, aid) as updated_base:
             state = updated_base.adopt_state() if updated_base else None
+        adopt6e_state = state
         messages = adopt_idelem['messages']['adopt6e_status']
-        obj.set_content(messages.get(state, messages['missing']))
+        frame = adopt6e_frames[adopt6e_frame]
+        obj.set_content(messages.get(state, messages['missing']).replace('{spinner}', frame))
+        # the browser must detect missing updates without relying on the lost connection
+        client.run_javascript(f'''
+            await getElement({obj.id})?.$nextTick();
+            const status = getHtmlElement({obj.id});
+            if (!status) return;
+            clearTimeout(status.adoptionTimeout);
+            const spinner = status.querySelector('.spinner6e');
+            if (spinner) spinner.textContent = '{frame}';
+            if ({json.dumps(state in ('adopt5a', 'adopt6c'))}) {{
+                status.adoptionTimeout = setTimeout(() => {{
+                    const spinner = status.querySelector('.spinner6e');
+                    if (spinner?.getClientRects().length)
+                        spinner.textContent = "⠿ (connection lost) ";
+                }}, 7000);
+            }}
+        ''')  # 'disconnected' message after 7 seconds of no events
 
+    def adoption_status_visible():
+        return (
+            adopt6e_state in ('adopt5a', 'adopt6c')
+            and adopt6e_label is not None
+            and not adopt6e_label.is_deleted
+            and client.has_socket_connection
+            and tabs.value == 'adopt'
+            and any(
+                isinstance(parent, ui.stepper) and parent.value == 'adopt6e'
+                for parent in adopt6e_label.ancestors()
+            )
+        )
+
+    adopt6e_watchers[client.id] = (base.id, adoption_status_visible)
+    client.on_delete(lambda: adopt6e_watchers.pop(client.id, None))
     idelem_lambdas = {
         'base_name': set_base_name,
         'adopt5c_code': set_adopt5c_code,
