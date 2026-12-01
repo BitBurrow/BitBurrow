@@ -734,16 +734,28 @@ def load_stepper_data(yaml_path: str):
     return data, all_steps, path_map, id_map
 
 
-def render_stepper(stage: str, idelem_lambdas=None, initial_path='', on_path_change=None):
+def render_stepper(
+    stage: str,  # which 'setup-*.yaml'
+    idelem_lambdas: dict = None,  # element ID -> callback
+    initial_path: str = '',
+    on_path_change=None,  # callback invoked with the newly selected path
+    radio_accessors: dict = None,  # step ID -> callback to read or save the radio choice
+):
     if idelem_lambdas is None:
         idelem_lambdas = dict()
+    if radio_accessors is None:
+        radio_accessors = dict()
     yaml_path = os.path.join(util.ui_path, f'setup-{stage}.yaml')
     data, all_steps, path_map, id_map = load_stepper_data(yaml_path)
     initial_step = path_map.get('' if initial_path == '' else initial_path, path_map[''])
     idelem = dict()  # map of maps
     done_set_contents = dict()
+    radios = dict()
 
     def set_contents(step_id):
+        if callback := radio_accessors.get(step_id):
+            radio = radios[step_id]
+            radio.set_value(callback() or next(iter(radio.options)))
         for obj_id, obj in idelem[step_id].items():
             key = (step_id, obj_id)
             callback = idelem_lambdas.get(obj_id)
@@ -756,12 +768,15 @@ def render_stepper(stage: str, idelem_lambdas=None, initial_path='', on_path_cha
     set_contents('pre_md')
     for s in all_steps:
         idelem[s['id']] = dict()
-    selected_radio_values = dict()
+    selected_radio_values = {
+        step_id: value for step_id, read in radio_accessors.items() if (value := read()) is not None
+    }
     child = initial_step
     while parent := child.get('parent'):
         for label, radio_child in parent['radio_children'].items():
             if radio_child is child:
-                selected_radio_values[parent['id']] = label
+                if selected_radio_values.setdefault(parent['id'], label) != label:
+                    initial_step = parent
                 break
         child = parent
     # 'header-nav' makes steps clickable (works, but possibly fragile after stepper.remove())
@@ -793,6 +808,15 @@ def render_stepper(stage: str, idelem_lambdas=None, initial_path='', on_path_cha
                     build_steps_down(s['radio_children'][e.value])
 
                 radio = ui.radio(choices, value=initial, on_change=select_branch).classes('w-full')
+                radios[s['id']] = radio
+                if callback := radio_accessors.get(s['id']):
+                    # browser events save user choices; set_value() only restores the branch
+                    radio.on('update:model-value', lambda: callback(radio.value))
+                    radio.on(
+                        'click',
+                        lambda: callback(radio.value),
+                        js_handler='(e) => { if (e.target.closest(".q-radio")) emit(); }',
+                    )
                 radio.add_slot(
                     'label',
                     r'''

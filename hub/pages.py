@@ -1,5 +1,4 @@
 import asyncio
-import base64
 from datetime import datetime as DateTime, timedelta as TimeDelta, timezone as TimeZone
 import fastapi
 import json
@@ -315,6 +314,7 @@ def home(client: Client):
         try:
             db.delete_base(card['id'])
             api.base_adoption_changed.emit(card['id'])
+            api.base_upnp_changed.emit(card['id'])
             nonlocal cards
             cards = build_rows()
             render_cards()
@@ -340,6 +340,7 @@ def home(client: Client):
 adopt6e_frames = '⠃⠆⠒⠰⠤⠆⠇⠖⠲⠴⠦⠇'
 adopt6e_frame = 0
 adopt6e_watchers = dict()
+upnp_watchers = dict()
 
 
 def refresh_adoption_animations():
@@ -348,9 +349,17 @@ def refresh_adoption_animations():
     # one timer and one emission per base, even with several setup tabs open
     for base_id in {bid for bid, visible in adopt6e_watchers.values() if visible()}:
         api.base_adoption_changed.emit(base_id)
+    for base_id in {bid for bid, visible in upnp_watchers.values() if visible()}:
+        api.base_upnp_changed.emit(base_id)
 
 
-app.timer(1, refresh_adoption_animations, immediate=False)  # annimation change every 1 second
+def refresh_upnp_result_ages():
+    for base_id in {bid for bid, visible in upnp_watchers.values() if visible(pending=False)}:
+        api.base_upnp_changed.emit(base_id)
+
+
+app.timer(1, refresh_adoption_animations, immediate=False)  # animate visible pending setup statuses
+app.timer(30, refresh_upnp_result_ages, immediate=False)  # refresh completed checks' relative ages
 
 
 @app.post('/setup/{subd}/adopt5c_code', dependencies=[fastapi.Depends(csrf.require_same_origin)])
@@ -390,101 +399,6 @@ def setup(client: Client, subd: str):
             uif.render_header(is_logged_in=True)
             idelem = uif.render_content(sections)
             return
-    upnp_running = False
-    upnp_status_label = None
-
-    def show_upnp_status(message: str) -> None:
-        if upnp_status_label is not None:
-            upnp_status_label.set_text(message)
-
-    def upnp_result_text(current_base: db.Base) -> str:
-        result = current_base.upnp_igd_url
-        if result == 'disabled':
-            return "UPnP discovery is disabled for this base router."
-        if result == 'unavailable':
-            return "UPnP is not available."
-        if result == 'failed':
-            return "Could not determine whether UPnP is available."
-        if not result or result == 'untried':
-            return "UPnP discovery has not produced a result."
-        controller_ip = urllib.parse.urlsplit(result).hostname
-        if not controller_ip:
-            return "Could not determine whether UPnP is available."
-        controller_ip = urllib.parse.unquote(controller_ip).split('%', 1)[0]
-        return f"UPnP is available. Controller IP address: {controller_ip}"
-
-    def upnp_result_is_recent(current_base: db.Base) -> bool:
-        attempted = current_base.upnp_igd_date
-        if attempted is None:
-            return False
-        if attempted.tzinfo is None or attempted.tzinfo.utcoffset(attempted) is None:
-            attempted = attempted.replace(tzinfo=TimeZone.utc)
-        age = DateTime.now(TimeZone.utc) - attempted
-        return TimeDelta(0) <= age < TimeDelta(minutes=3)
-
-    async def discover_upnp() -> None:
-        nonlocal upnp_running
-        if upnp_running:
-            return
-        upnp_running = True
-        try:
-            with db.base_by_subd(subd, aid) as current_base:
-                if current_base is None:
-                    show_upnp_status("The base router could not be found.")
-                    return
-            if current_base.upnp_igd_url == 'disabled':
-                show_upnp_status(upnp_result_text(current_base))
-                return
-            if upnp_result_is_recent(current_base):
-                show_upnp_status(upnp_result_text(current_base))
-                return
-            show_upnp_status("Checking whether UPnP is available…")
-            try:  # enqueue UPnP discovery task
-                """Queue UPnP discovery using the newest captured miniupnpc probe packets."""
-                pcap = db.get_blob('upnp_discovery_pcap')
-                if not pcap:
-                    raise Berror("B60561 UPnP discovery packet capture is unavailable")
-                task_id = db.enqueue_task(
-                    base_id=current_base.id,
-                    method='discover_upnp',
-                    args={'pcap': base64.b64encode(pcap).decode('ascii')},
-                    priority=8,
-                    dedupe=7,
-                )
-            except Berror as e:
-                logger.warning(str(e))
-                db.set_upnp_igd_result(current_base.id, 'failed')
-                show_upnp_status("Could not determine whether UPnP is available.")
-                return
-            deadline = asyncio.get_running_loop().time() + 30
-            while asyncio.get_running_loop().time() < deadline:
-                task_status = db.get_base_task_status(task_id, current_base.id)
-                if task_status in (db.BaseTaskStatus.DONE, db.BaseTaskStatus.FAILED):
-                    with db.base_by_subd(subd, aid) as current_base:
-                        if current_base is None:
-                            show_upnp_status("The base router could not be found.")
-                        else:
-                            show_upnp_status(upnp_result_text(current_base))
-                    return
-                if task_status is None:
-                    db.set_upnp_igd_result(current_base.id, 'failed')
-                    show_upnp_status("Could not determine whether UPnP is available.")
-                    return
-                await asyncio.sleep(0.25)
-            if db.timeout_upnp_discovery(task_id, current_base.id):
-                message = f"UPnP discovery task {task_id} timed out"
-                logger.info(f"B60568 base {current_base.subd} {message}")
-            with db.base_by_subd(subd, aid) as current_base:
-                if current_base is None:
-                    show_upnp_status("The base router could not be found.")
-                else:
-                    show_upnp_status(upnp_result_text(current_base))
-        finally:
-            upnp_running = False
-
-    async def on_tab_change(e) -> None:
-        if e.value == 'status':
-            await discover_upnp()
 
     def render_add_devices():
         ui.label('Add a device name below:').classes('text-lg font-medium')
@@ -539,6 +453,26 @@ def setup(client: Client, subd: str):
     adopt5c_code_lock = asyncio.Lock()
     adopt5c_code_url = f'{conf.get('frontend.site_code')}/setup/{base.subd}/adopt5c_code'
     restoring_step = True  # True→rebuilding, use 'view'; False→stepper is built, use 'issue'
+
+    def set_activity_status(obj, message, active):
+        frame = adopt6e_frames[adopt6e_frame]
+        obj.set_content(message.replace('{spinner}', frame))
+        # the browser must detect missing updates without relying on the lost connection
+        client.run_javascript(f'''
+            await getElement({obj.id})?.$nextTick();
+            const status = getHtmlElement({obj.id});
+            if (!status) return;
+            clearTimeout(status.adoptionTimeout);
+            const spinner = status.querySelector('.spinner6e');
+            if (spinner) spinner.textContent = '{frame}';
+            if ({json.dumps(active)}) {{
+                status.adoptionTimeout = setTimeout(() => {{
+                    const spinner = status.querySelector('.spinner6e');
+                    if (spinner?.getClientRects().length)
+                        spinner.textContent = "⠿ (connection lost) ";
+                }}, 7000);
+            }}
+        ''')  # 'disconnected' message after 7 seconds of no events
 
     async def load_adopt5c_code(obj, action):
         nonlocal adopt5c_code_ott_id
@@ -644,24 +578,9 @@ def setup(client: Client, subd: str):
             state = updated_base.adopt_state() if updated_base else None
         adopt6e_state = state
         messages = adopt_idelem['messages']['adopt6e_status']
-        frame = adopt6e_frames[adopt6e_frame]
-        obj.set_content(messages.get(state, messages['missing']).replace('{spinner}', frame))
-        # the browser must detect missing updates without relying on the lost connection
-        client.run_javascript(f'''
-            await getElement({obj.id})?.$nextTick();
-            const status = getHtmlElement({obj.id});
-            if (!status) return;
-            clearTimeout(status.adoptionTimeout);
-            const spinner = status.querySelector('.spinner6e');
-            if (spinner) spinner.textContent = '{frame}';
-            if ({json.dumps(state in ('adopt5a', 'adopt6c'))}) {{
-                status.adoptionTimeout = setTimeout(() => {{
-                    const spinner = status.querySelector('.spinner6e');
-                    if (spinner?.getClientRects().length)
-                        spinner.textContent = "⠿ (connection lost) ";
-                }}, 7000);
-            }}
-        ''')  # 'disconnected' message after 7 seconds of no events
+        set_activity_status(
+            obj, messages.get(state, messages['missing']), state in ('adopt5a', 'adopt6c')
+        )
 
     def adoption_status_visible():
         return (
@@ -676,6 +595,111 @@ def setup(client: Client, subd: str):
             )
         )
 
+    upnp_status_label = None
+    upnp_pending = False
+
+    def upnp_result_text(current_base: db.Base) -> str:
+        result = current_base.upnp_igd_url
+        messages = adopt_idelem['messages']['door_upnp_status']
+        if result in ('', 'untried'):
+            return messages['untried']
+        available = (
+            result.startswith(('http://', 'https://')) and urllib.parse.urlsplit(result).hostname
+        )
+        if available:
+            status = 'available'
+        elif result == 'unavailable':  # no UPnP
+            status = 'unavailable'
+        else:
+            status = 'failed'  # UPnP availability unknown
+        attempted = current_base.upnp_igd_date
+        if attempted.tzinfo is None:
+            attempted = attempted.replace(tzinfo=TimeZone.utc)
+        d = uif.human_duration(DateTime.now(TimeZone.utc) - attempted, positive_only=True)
+        return messages[status].format(duration="just now" if d == '–' else f"{d} ago")
+
+    def on_upnp_status_refresh(changed_base_id):
+        nonlocal upnp_pending
+        obj = upnp_status_label
+        if obj is None or obj.is_deleted or changed_base_id != base.id:
+            return
+        with db.base_by_subd(subd, aid) as current_base:
+            if current_base is None:
+                upnp_pending = False
+                set_activity_status(obj, "The base router could not be found.", False)
+                return
+        messages = adopt_idelem['messages']['door_upnp_status']
+        if current_base.adopt_state() < 'adopt6e':
+            upnp_pending = False
+            set_activity_status(obj, messages['not_connected'], False)
+            return
+        task = db.get_upnp_discovery_task(base.id)
+        upnp_pending = task is not None and task.status in (
+            db.BaseTaskStatus.QUEUED,
+            db.BaseTaskStatus.ASSIGNED,
+        )
+        if upnp_pending:
+            message = messages['checking']
+        else:
+            message = upnp_result_text(current_base)
+        set_activity_status(obj, message, upnp_pending)
+
+    def door_way(value=None):
+        methods = {
+            'UPnP': db.DoorType.UPNP,
+            'Manual': db.DoorType.MANUAL,
+            'Swap routers': db.DoorType.DIRECT,
+            'Skip': db.DoorType.NONE,
+        }
+        with db.base_by_subd(subd, aid) as current_base:
+            if current_base is None:
+                return None
+            if value is not None:
+                current_base.door_way = methods[value]
+            return {method: label for label, method in methods.items()}.get(current_base.door_way)
+
+    def check_upnp(again=False):
+        with db.base_by_subd(subd, aid) as current_base:
+            should_discover = current_base is not None and (
+                again or current_base.door_way == db.DoorType.UPNP
+            )
+        if should_discover:
+            api.discover_upnp(current_base, again=again)
+        on_upnp_status_refresh(base.id)
+
+    def set_upnp_status_label(obj):
+        nonlocal upnp_status_label
+        upnp_status_label = obj
+
+    def is_upnp_step_open():
+        return (
+            upnp_status_label is not None
+            and not upnp_status_label.is_deleted
+            and tabs.value == 'adopt'
+            and any(
+                isinstance(parent, ui.stepper) and parent.value == 'door_upnp'
+                for parent in upnp_status_label.ancestors()
+            )
+        )
+
+    def on_upnp_adoption_refresh(changed_base_id):
+        if changed_base_id == base.id and is_upnp_step_open():
+            check_upnp()
+
+    def on_adopt_path_change(path):
+        db.set_setup_ui_path(base.id, path)
+        if is_upnp_step_open():
+            check_upnp()
+
+    def on_tab_change(e):
+        if e.value == 'adopt' and is_upnp_step_open():
+            check_upnp()
+
+    def upnp_status_visible(*, pending=True):
+        return upnp_pending == pending and client.has_socket_connection and is_upnp_step_open()
+
+    upnp_watchers[client.id] = (base.id, upnp_status_visible)
+    client.on_delete(lambda: upnp_watchers.pop(client.id, None))
     adopt6e_watchers[client.id] = (base.id, adoption_status_visible)
     client.on_delete(lambda: adopt6e_watchers.pop(client.id, None))
     idelem_lambdas = {
@@ -683,11 +707,14 @@ def setup(client: Client, subd: str):
         'adopt5c_code': set_adopt5c_code,
         'adopt5c_code_time': set_adopt5c_code_time_label,
         'adopt6e_status': set_adopt6e_label,
+        'door_upnp_status': set_upnp_status_label,
     }
     # subscribe before reading, so a ping during page creation cannot be missed
     api.base_adoption_changed.subscribe(on_adopt6e_status_refresh)
     api.base_adoption_changed.subscribe(on_adopt5c_code_time_refresh)
+    api.base_adoption_changed.subscribe(on_upnp_adoption_refresh)
     api.adopt5c_code_time_left.subscribe(on_adopt5c_code_time_refresh)
+    api.base_upnp_changed.subscribe(on_upnp_status_refresh)
     adopt5c_code_timer = ui.timer(
         10, lambda: api.adopt5c_code_time_left.emit(base.id), active=False
     )
@@ -714,21 +741,27 @@ def setup(client: Client, subd: str):
                 'if (a && a.getAttribute("href") === "#adopt5c_regenerate") '
                 '{ e.preventDefault(); emit(); } }'
             ),
+        ).on(
+            'click',
+            lambda: check_upnp(again=True),
+            js_handler=(
+                '(e) => { const a = e.target.closest("a"); '
+                'if (a && a.getAttribute("href") === "#door_upnp_again") '
+                '{ e.preventDefault(); emit(); } }'
+            ),
         ):
             adopt_idelem = uif.render_stepper(
                 'adopt',
                 idelem_lambdas,
                 initial_path=base.setup_ui_path,
-                on_path_change=lambda path: db.set_setup_ui_path(base.id, path),
+                on_path_change=on_adopt_path_change,
+                radio_accessors={'door_method': door_way},
             )
             restoring_step = False
             on_adopt6e_status_refresh(base.id)
+            if upnp_status_label is not None:
+                check_upnp()
         with ui.tab_panel('status'):
-            with ui.card().classes('w-full max-w-5xl mb-4'):
-                ui.label('UPnP discovery').classes('text-lg font-medium')
-                upnp_status_label = ui.label('Checking whether UPnP is available…').classes(
-                    'text-base'
-                )
             uif.render_stepper('enable')
             render_add_devices()
         with ui.tab_panel('settings'):

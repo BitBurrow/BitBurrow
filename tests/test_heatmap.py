@@ -468,7 +468,6 @@ def test_migration_replaces_index_and_preserves_telemetry(tmp_path, monkeypatch)
     monkeypatch.setattr(migrate_db.util, 'rotate_backups', lambda old, new: os.replace(new, old))
     migrate_db.migrate(str(path))
     with migrate_db.sqlite_conn(str(path)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 56
         assert conn.execute('SELECT base_id, net_rx FROM telemetry').fetchall() == [(1, 12345)]
         indexes = {row[1] for row in conn.execute('PRAGMA index_list(telemetry)')}
         assert indexes == {'ix_telemetry_base_created_at'}

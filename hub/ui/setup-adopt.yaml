@@ -22,10 +22,32 @@ messages:
       **Current status:** <span class="spinner6e">{spinner}</span> base router has
       contacted the hub; waiting for the router to finish connecting
     adopt6e: |-
-      **Current status:** ✅ base router has connected; your base router has connected to
+      **Current status:** ✔ base router has connected; your base router has connected to
       the BitBurrow hub; choose "Next", below
     missing: |-
       **Current status:** base could not be found
+  door_upnp_status:
+    untried: |-
+      **Current status:** ☐ UPnP has not been checked
+      ([check now](#door_upnp_again))
+    available: |-
+      **Current status:** ✔ UPnP is available (checked {duration})
+      ([check again now](#door_upnp_again))
+    unavailable: |-
+      **Current status:** ✘ unfortunately, UPnP is not available at the base router
+      location (checked {duration}); enable it on the upstream router and try again,
+      or choose a different external access method in the previous step
+      ([check again now](#door_upnp_again))
+    failed: |-
+      **Current status:** ⚠ could not determine if UPnP is available at the base
+      router location (last attempt {duration})
+      ([check again now](#door_upnp_again))
+    not_connected: |-
+      **Current status:** ⮌ the base router must first be connected to the BitBurrow
+      hub before it can check UPnP
+    checking: |-
+      **Current status:** <span class="spinner6e">{spinner}</span>
+      Checking if UPnP is available …
 steps:
 - path: ''
   title: Before you start
@@ -169,8 +191,7 @@ steps:
   md: |-
     Copy the text from the block of code below. You can use the button in
     the top-right corner of the code box for this.
-    {{ label(id='adopt5c_code_time', text='') }}
-    [Regenerate code now](#adopt5c_regenerate)
+    {{ label(id='adopt5c_code_time', text='') }} ([regenerate code now](#adopt5c_regenerate))
 
     {{ code_block(id='adopt5c_code', text='', language='sh') }}
   help:
@@ -227,27 +248,28 @@ steps:
   title: Choose an external access method
   md: |-
     Choose how you want to enable trusted devices elsewhere on the internet to connect
-    to this base router.
+    to this base router. If you are unsure, try UPnP.
 
-    * ( ) **UPnP**: If available, this is the easiest.
-    * ( ) **Manual**: Configure UDP port forwarding manually on the upstream router.
-    * ( ) **Swap routers**: Remove your existing router and use this new base router as your
+    * ( ) ** UPnP**: 👍 If available, this is the easiest.
+    * ( ) ** Manual**: 🔨 Configure UDP port forwarding manually on the upstream router.
+    * ( ) **Replace**: 🌐 Replace your existing router with this new base router as your
       primary router.
-    * ( ) **Skip**: Don't enable other devices to connect at this time.
-  id: inbound_udp_method
+    * ( ) **Skip**: 🛇 Don't enable other devices to connect at this time.
+  id: door_method
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/UPnP
-  title: Work-in-progress
-  md: Work in progress ...
-  id: inbound_udp_upnp
+  title: Check for UPnP
+  md: |-
+    {{ label(id='door_upnp_status', text='') }}
+  id: door_upnp
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Manual
   title: Work-in-progress
   md: Work in progress ...
-  id: inbound_udp_manual
-- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Swap routers
+  id: door_manual
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Replace
   title: Work-in-progress
   md: Work in progress ...
-  id: inbound_udp_public_ip
+  id: door_public_ip
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Skip
   title: Work-in-progress
   md: Work in progress ...
-  id: inbound_udp_skip
+  id: door_skip

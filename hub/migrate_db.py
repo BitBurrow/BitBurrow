@@ -24,7 +24,7 @@ import hub.util as util
 #    * atomically replace the old file
 # Docs: https://sqlite.org/pragma.html#pragma_user_version
 
-db_schema_version = 56
+db_schema_version = 58
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, console)
@@ -317,6 +317,14 @@ def migrate_versions(db_path: str, version: int, target: int, engine) -> None:
         version = 55
     if version < 56 <= target:  # version 55 → 56: refactor DB indexes in class Telemetry
         version = 56
+    if version < 58 <= target:  # version 57 → 58: initialize Base.door_way
+        with sqlite_conn(db_path) as conn:
+            conn.execute('BEGIN IMMEDIATE;')
+            columns = {r[1] for r in conn.execute('PRAGMA table_info(base);')}
+            if 'door_way' not in columns:
+                conn.execute('ALTER TABLE base ADD COLUMN door_way TEXT;')
+            conn.execute('UPDATE base SET door_way=?;', (db.DoorType.NONE.name,))
+        version = 58
     # if version < ... <= target:
     #     ...
     #     version = ...

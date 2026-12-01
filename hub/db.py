@@ -425,6 +425,13 @@ oldest_compatible_base_epoch = 31  # first base epoch requesting '/<cver>/base/t
 update_timeout = TimeDelta(minutes=20)
 
 
+class DoorType(enum.Enum):  # method selected for in-bound UDP
+    UPNP = 10  # open an inbound port via UPnP
+    MANUAL = 20  # user will set up port forwarding
+    DIRECT = 30  # port forwarding not needed
+    NONE = 40  # in-bound UDP not used
+
+
 class Base(SQLModel, table=True):
     id: int | None = Field(primary_key=True, default=None)
     account_id: int | None = Field(index=True, foreign_key='account.id')  # base admin--manager
@@ -443,7 +450,8 @@ class Base(SQLModel, table=True):
     file_xver: str = default_xver  # last confirmed base release version
     platform: Platform | None = None
     setup_ui_path: str = ''  # path of last-active step in 'setup-adopt.yaml'; '' means root
-    upnp_igd_url: str = 'untried'  # UPnP control URL or r'^(untried|disabled|unavailable|failed)$'
+    door_way: DoorType = DoorType.NONE  # for base router interface $(ip route show default)
+    upnp_igd_url: str = 'untried'  # UPnP control URL or r'^(untried|unavailable|failed)$'
     upnp_igd_date: DateTime = Field(  # date of last UPnP discovery attempt
         sa_column=Column(sqlalchemy.DateTime(timezone=True)),
         default=DateTime(1970, 1, 1, tzinfo=TimeZone.utc),  # Unix epoch
@@ -993,6 +1001,18 @@ def finish_task_result(
 ###
 
 
+def get_upnp_discovery_task(base_id: int) -> BaseTask | None:
+    """Return the latest UPnP query, including a queued or unfinished one."""
+    with Session(engine) as session:
+        statement = (
+            select(BaseTask)
+            .where(BaseTask.base_id == base_id, BaseTask.method == 'discover_upnp')
+            .order_by(BaseTask.id.desc())
+            .limit(1)
+        )
+        return session.exec(statement).first()
+
+
 def set_upnp_igd_result(base_id: int, upnp_igd_url: str) -> None:
     """Store a completed UPnP discovery result and its completion time."""
     with Session(engine) as session:
@@ -1027,13 +1047,14 @@ def timeout_upnp_discovery(task_id: int, base_id: int) -> bool:
         if result.rowcount != 1:
             session.rollback()
             return False
-        base = session.get(Base, base_id)
-        if base is None:
-            session.rollback()
-            raise Berror(f"B60564 base {base_id} not found")
-        base.upnp_igd_url = 'failed'
-        base.upnp_igd_date = now
-        session.add(base)
+        newer_query = select(BaseTask.id).where(  # two discovery tasks can coexist
+            BaseTask.base_id == base_id, BaseTask.method == 'discover_upnp', BaseTask.id > task_id
+        )
+        session.exec(
+            update(Base)
+            .where(Base.id == base_id, ~newer_query.exists())
+            .values(upnp_igd_url='failed', upnp_igd_date=now)
+        )
         session.commit()
         return True
 

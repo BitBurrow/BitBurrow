@@ -18,7 +18,12 @@ local run_command_for = base.run_command_for
 local shell_quote = base.shell_quote
 local sleep = base.sleep
 local trim = base.trim
+local uptime_seconds = base.uptime_seconds
 local write_text_file = base.write_text_file
+
+local function monotonic_time()
+    return assert(uptime_seconds(), "B47239 cannot read UPnP deadline clock")
+end
 
 local function xml_unescape(value)
     if not value then return nil end
@@ -223,10 +228,12 @@ local min_upnp_probe_packets = 2
 local max_upnp_probe_packets = 11
 local max_upnp_replay_span_us = 15000000
 local max_upnp_capture_packets = 128
-local max_upnp_capture_seconds = 30
+local max_upnp_capture_seconds = 45
+local max_upnp_capture_start_seconds = 15
+local max_upnp_capture_stop_seconds = 3
 local max_upnp_locations = 8
 local max_upnp_igds = 8
-local max_upnp_description_seconds = 12
+local max_upnp_description_seconds = 18
 local max_upnp_result_bytes = 18000
 
 local function upnp_url_policy(url, gateway, source_ip, source_prefix)
@@ -289,14 +296,15 @@ local function filter_upnp_locations(candidates, gateway, source_ip, source_pref
         end
     end
     for _, location in ipairs(fallback_locations) do locations[#locations + 1] = location end
-    return locations, response_count
+    return locations, response_count, location_limit_warned
 end
 
 local function read_upnp_control_url(location, seconds_left, gateway, source_ip, source_prefix)
+    local request_timeout = math.min(4.5, seconds_left or 4.5)
+    if request_timeout <= 0 then return nil, false end
     local xml_path = make_temp_path()
     if not xml_path then return nil, false end
-    local request_timeout = math.max(1, math.min(3, seconds_left or 3))
-    local connect_timeout = math.min(2, request_timeout)
+    local connect_timeout = math.min(3, request_timeout)
     local curl_command = 'curl -q -fsS --globoff --noproxy "*" --connect-timeout '
             .. tostring(connect_timeout) .. ' --max-time '
             .. tostring(request_timeout) .. ' ' .. shell_quote(location)
@@ -332,7 +340,7 @@ local function read_upnp_igds(locations, gateway, source_ip, source_prefix)
     local igds = {}
     local seen_control_urls = {}
     local descriptions_read = 0
-    local description_deadline = os.time() + max_upnp_description_seconds
+    local description_deadline = monotonic_time() + max_upnp_description_seconds
     local igd_limit_warned = false
     for _, location in ipairs(locations) do
         if #igds >= max_upnp_igds then
@@ -342,7 +350,7 @@ local function read_upnp_igds(locations, gateway, source_ip, source_prefix)
             end
             break
         end
-        local seconds_left = description_deadline - os.time()
+        local seconds_left = description_deadline - monotonic_time()
         if seconds_left <= 0 then
             log_warning("B39908 UPnP device-description time limit reached")
             break
@@ -497,7 +505,7 @@ local function extract_upnp_msearches(pcap_data)
                 first_fraction_us = fraction_us
             end
             local delay_us = (timestamp_sec - first_sec) * 1000000 + fraction_us - first_fraction_us
-            if delay_us < 0 then
+            if #probes > 0 and delay_us < probes[#probes].delay_us then
                 return nil, 'M-SEARCH packet timestamps are not monotonic'
             end
             if delay_us > max_upnp_replay_span_us then
@@ -625,9 +633,11 @@ end
 local function stop_capture(capture)
     for _, signal in ipairs({'TERM', 'KILL'}) do
         run_command(capture_command(capture, signal), false, true)
-        for _ = 1, 20 do
+        local deadline = monotonic_time() + max_upnp_capture_stop_seconds
+        while true do
             if not capture_running(capture) then return true end
-            sleep(0.1)
+            local remaining = deadline - monotonic_time()
+            if remaining <= 0 or not sleep(math.min(0.1, remaining)) then break end
         end
     end
     return not capture_running(capture)
@@ -658,13 +668,15 @@ local function start_upnp_capture(interface, capture_path, status_path, filter)
         stop_capture(capture)
         return nil, 'cannot start tcpdump time-limit watchdog'
     end
-    for _ = 1, 100 do
+    local deadline = monotonic_time() + max_upnp_capture_start_seconds
+    while true do
         local grep_command = 'grep -Eq '
                 .. shell_quote('^(tcpdump: )?listening on ')
                 .. ' ' .. shell_quote(status_path)
         if run_command(grep_command, true, true) then return capture end
         if not capture_running(capture) then break end
-        sleep(0.1)
+        local remaining = deadline - monotonic_time()
+        if remaining <= 0 or not sleep(math.min(0.1, remaining)) then break end
     end
     local problem
     if capture_running(capture) then
@@ -857,6 +869,8 @@ local function discover_upnp_pcap(pcap_base64)
             result = "B27416 cannot build UPnP packet replay PCAPs: " .. packet_pcap_problem
             break
         end
+        -- miniUPnP advertises MX=2 for its normal two-second search window;
+        -- honor the captured MX and allow one extra second for late responses
         wait_seconds = probe_mx + 1
         log_debug(
             "UPnP discovery probe source: " .. source_ip .. ":" .. source_port .. " on " .. wan_if
@@ -868,7 +882,7 @@ local function discover_upnp_pcap(pcap_base64)
                 .. ' or (dst host ' .. source_ip .. ' and dst port '
                 .. tostring(source_port) .. '))'
         local capture_problem
-        capture_deadline = os.time() + max_upnp_capture_seconds
+        capture_deadline = monotonic_time() + max_upnp_capture_seconds
         capture, capture_problem = start_upnp_capture(
             wan_if,
             capture_path,
@@ -887,20 +901,22 @@ local function discover_upnp_pcap(pcap_base64)
         -- approximate original timing on those builds as well
         local replay_outputs = {}
         local replay_failure = nil
+        -- one origin prevents command startup time from accumulating in the packet gaps
+        local replay_started = monotonic_time()
         for index, packet_path in ipairs(replay_packet_paths) do
             if index > 1 then
-                local gap_us = probe_packets[index].delay_us - probe_packets[index - 1].delay_us
-                local gap = gap_us / 1000000  -- in seconds
-                if capture_deadline and os.time() + math.ceil(gap) > capture_deadline then
+                local replay_at = replay_started + probe_packets[index].delay_us / 1000000
+                local gap = replay_at - monotonic_time()
+                if replay_at > capture_deadline then
                     replay_failure = "B53263 UPnP replay would exceed capture time limit"
                     break
                 end
-                if not sleep(gap) then
+                if gap > 0 and not sleep(gap) then
                     replay_failure = "B83461 sleep failed before packet " .. tostring(index)
                     break
                 end
             end
-            local remaining = math.min(max_upnp_capture_seconds, capture_deadline - os.time())
+            local remaining = capture_deadline - monotonic_time()
             if remaining <= 0 then
                 replay_failure = "B53264 UPnP replay would exceed capture time limit"
                 break
@@ -942,7 +958,7 @@ local function discover_upnp_pcap(pcap_base64)
         end
         -- a device may delay a unicast response for any time from zero through
         -- the requested MX value; the payload parser clamps MX to UPnP's 1..5
-        response_wait_seconds = math.max(0, math.min(wait_seconds, capture_deadline - os.time()))
+        response_wait_seconds = math.max(0, math.min(wait_seconds, capture_deadline - monotonic_time()))
         if response_wait_seconds < wait_seconds then
             log_warning("B05332 UPnP limited to " .. tostring(response_wait_seconds) .. " seconds")
         end
@@ -1046,7 +1062,7 @@ local function discover_upnp_pcap(pcap_base64)
                 location_candidates[#location_candidates + 1] = location
             end
         end
-        local locations, upnp_response_count = filter_upnp_locations(
+        local locations, upnp_response_count, locations_limited = filter_upnp_locations(
             location_candidates,
             gateway,
             source_ip,
@@ -1058,8 +1074,14 @@ local function discover_upnp_pcap(pcap_base64)
             source_ip,
             source_prefix
         )
-        if #locations > 0 and descriptions_read == 0 then
-            result = "B60567 cannot read any UPnP device description"
+        if #igds == 0 and (locations_limited or descriptions_read < #locations) then
+            result = "B60567 could not check all UPnP device descriptions"
+            break
+        end
+        if #igds == 0 and (response_wait_seconds < probe_mx
+                or capture_time_limit_reached(capture_status)
+                or (capture_packet_count(capture_status) or 0) >= max_upnp_capture_packets) then
+            result = "B72643 UPnP capture ended before absence of an IGD could be confirmed"
             break
         end
         if #locations == 0 then
@@ -1224,7 +1246,7 @@ local function discover_upnp_miniupnpc()
     -- description URLs through the bounded common path below; note that
     -- some platforms that have 'upnpc' do not have 'upnp-listdevices'
     local command = 'LC_ALL=C upnpc -m ' .. shell_quote(source_ip) .. ' -P'
-    local output, problem, exit_code, timed_out = run_command_for(command, 30, true, true)
+    local output, problem, exit_code, timed_out = run_command_for(command, 45, true, true)
     if timed_out then return nil, "B37602 upnpc -P timed out" end
     if not exit_code then return nil, "B39609 cannot run upnpc -P: " .. tostring(problem) end
     output = output or problem
@@ -1235,7 +1257,7 @@ local function discover_upnp_miniupnpc()
         return nil, "B56290 upnpc -P exited with status "
                 .. tostring(exit_code)
     end
-    local locations, response_count = filter_upnp_locations(
+    local locations, response_count, locations_limited = filter_upnp_locations(
         parsed.locations,
         gateway,
         source_ip,
@@ -1247,8 +1269,8 @@ local function discover_upnp_miniupnpc()
         source_ip,
         source_prefix
     )
-    if #locations > 0 and descriptions_read == 0 then
-        return nil, "B10450 cannot read any UPnP device description"
+    if #igds == 0 and (locations_limited or descriptions_read < #locations) then
+        return nil, "B10450 could not check all UPnP device descriptions"
     end
     local result = upnp_result_json(gateway, 'miniupnpc', response_count, igds)
     return true, result, #igds > 0

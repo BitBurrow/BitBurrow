@@ -35,6 +35,8 @@ logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, 
 active_long_polls = 0
 active_long_polls_lock = asyncio.Lock()
 base_adoption_changed = nicegui.Event[int]()  # the API and UI must run in the same worker process
+base_upnp_changed = nicegui.Event[int]()
+upnp_discovery_timeouts: dict[int, tuple[DateTime, asyncio.TimerHandle]] = dict()
 adopt5c_code_time_left = nicegui.Event[int]()
 
 adopt5l_route = '/5l/{subd}'  # download adopt5p.sh  (list of adopt stages in class Base())
@@ -143,8 +145,75 @@ async def log_error(subd: str, request: Request) -> Response:
 
 
 ###
-### UPnP discovery task results
+### UPnP discovery tasks and results
 ###
+
+
+def schedule_upnp_discovery_timeout(task: db.BaseTask, subd: str) -> None:
+    if scheduled := upnp_discovery_timeouts.pop(task.id, None):
+        scheduled[1].cancel()
+    queued = task.status == db.BaseTaskStatus.QUEUED
+    started = task.created_at if queued else task.assigned_at or task.created_at
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=TimeZone.utc)
+    seconds = 300 if queued else 600
+    age = max(0, (DateTime.now(TimeZone.utc) - started).total_seconds())
+    # use stored dates only to recover elapsed time, then wait on the loop's monotonic clock
+    timer = asyncio.get_running_loop().call_later(
+        max(0, seconds - age), timeout_upnp_discovery, task.id, task.base_id, subd, queued
+    )
+    upnp_discovery_timeouts[task.id] = (task.created_at, timer)
+
+
+def timeout_upnp_discovery(task_id: int, base_id: int, subd: str, queued: bool = False) -> None:
+    scheduled = upnp_discovery_timeouts.pop(task_id, None)
+    task = db.get_task(task_id)
+    if (
+        task is None
+        or task.base_id != base_id
+        or task.method != 'discover_upnp'
+        or (scheduled is not None and scheduled[0] != task.created_at)
+    ):
+        return
+    if queued and task.status == db.BaseTaskStatus.ASSIGNED:
+        schedule_upnp_discovery_timeout(task, subd)
+        return
+    if db.timeout_upnp_discovery(task_id, base_id):
+        logger.info(f"B60568 base {subd} UPnP discovery task {task_id} timed out")
+        base_upnp_changed.emit(base_id)
+
+
+def discover_upnp(base: db.Base, *, again: bool = False) -> None:
+    """Reuse a pending query or queue discovery, with one timeout shared by all tabs."""
+    if base.adopt_state() < 'adopt6e':
+        return
+    task = db.get_upnp_discovery_task(base.id)
+    if task is None or task.status not in (db.BaseTaskStatus.QUEUED, db.BaseTaskStatus.ASSIGNED):
+        if not again and base.upnp_igd_url not in ('', 'untried'):
+            return
+        try:
+            pcap = db.get_blob('upnp_discovery_pcap')
+            if not pcap:
+                raise Berror("B60561 UPnP discovery packet capture is unavailable")
+            task_id = db.enqueue_task(
+                base_id=base.id,
+                method='discover_upnp',
+                args={'pcap': base64.b64encode(pcap).decode('ascii')},
+                priority=8,
+                dedupe=7,
+            )
+            task = db.get_task(task_id)
+            if task is None:
+                return
+        except Berror as e:
+            logger.warning(str(e))
+            db.set_upnp_igd_result(base.id, 'failed')
+            base_upnp_changed.emit(base.id)
+            return
+    scheduled = upnp_discovery_timeouts.get(task.id)
+    if scheduled is None or scheduled[0] != task.created_at:
+        schedule_upnp_discovery_timeout(task, base.subd)
+    base_upnp_changed.emit(base.id)
 
 
 def parse_upnp_discovery_result(output: str) -> tuple[str, list[dict[str, str]], int]:
@@ -598,6 +667,9 @@ async def ping(
             task = db.next_task(base_id, unstale=stale_tasks_check)
             stale_tasks_check = False  # avoid unnecessary DB activity
             if task:
+                if task.method == 'discover_upnp':
+                    schedule_upnp_discovery_timeout(task, subd)
+                    base_upnp_changed.emit(base_id)
                 return BaseResult(
                     subd=subd,
                     status='ok',
@@ -650,7 +722,14 @@ async def task_result(
             except ValueError:
                 raise Berror(f"B72809 invalid task_id: {task_id}")
             if processor and newly_finished:
-                processor.finish(base)
+                latest = (
+                    db.get_upnp_discovery_task(base.id) if task_method == 'discover_upnp' else None
+                )
+                # a timed-out query must not overwrite the result of a newer query
+                if task_method != 'discover_upnp' or (
+                    latest is not None and latest.id == int(task_id)
+                ):
+                    processor.finish(base)
             status = 'succeeded' if ok else 'failed'
             e = f"B35214 finished task {task_id} {task_method} {status}: {repr(output[:100])}"
             if ok or (task_method == 'rce' and output.startswith('RCE exited with status ')):
@@ -661,6 +740,10 @@ async def task_result(
             logger.warning(f"{e} (base {subd} at {ip})")
             raise BaseError("B34089 invalid task_result request")
         # base.telemetry = ...
+    if task_method == 'discover_upnp' and newly_finished:
+        if scheduled := upnp_discovery_timeouts.pop(int(task_id), None):
+            scheduled[1].cancel()
+        base_upnp_changed.emit(base.id)  # subscribers read only after the result is committed
     if task_method == 'rce' and newly_finished:
         await util.write_to_pipe(
             int(task_id),

@@ -2809,6 +2809,7 @@ local function handle_task(task_id, task_method, task_args)
                 shell_quote = shell_quote,
                 sleep = sleep,
                 trim = trim,
+                uptime_seconds = uptime_seconds,
                 write_text_file = write_text_file,
             })
             assert(type(discover) == 'function', "upnp.lua did not return a discovery function")
