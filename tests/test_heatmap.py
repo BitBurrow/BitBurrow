@@ -31,6 +31,28 @@ def add_pings(times):
         session.commit()
 
 
+@pytest.mark.parametrize('offset', [TimeDelta(0), TimeDelta(minutes=3, microseconds=123456)])
+@pytest.mark.parametrize('tz', [None, TimeZone.utc, TimeZone(TimeDelta(hours=5, minutes=45))])
+def test_ping_slots_preserve_boundaries_and_filter_bases(database, offset, tz):
+    start = day + offset
+    add_pings(
+        start + TimeDelta(minutes=minutes, microseconds=microseconds)
+        for minutes, microseconds in [(40, 0), (30, 0), (20, -1), (10, 0), (0, 1), (0, 0), (44, 0)]
+    )
+    with Session(db.engine) as session:
+        session.add(db.Telemetry(base_id=2, created_at=start + TimeDelta(minutes=20)))
+        session.commit()
+    begin = start.astimezone(tz) if tz else start.replace(tzinfo=None)
+    end = begin + TimeDelta(minutes=45)
+    assert db.get_ping_slots(1, begin, end) == [
+        start + TimeDelta(minutes=minutes) for minutes in (0, 10, 30)
+    ]
+    assert db.get_ping_slots(1, begin + TimeDelta(minutes=20), begin + TimeDelta(minutes=30)) == []
+    assert db.get_ping_slots(2, begin, end) == [start + TimeDelta(minutes=20)]
+    assert db.get_ping_slots(1, begin, begin + TimeDelta(minutes=9)) == []
+    assert db.get_ping_slots(1, end, begin) == []
+
+
 def test_clipped_samples_share_history(database, monkeypatch):
     middle = day + TimeDelta(days=1)
     now = middle + TimeDelta(days=1, minutes=25)

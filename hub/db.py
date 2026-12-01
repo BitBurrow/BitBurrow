@@ -1056,18 +1056,24 @@ def get_ping_slots(base_id: int, start: DateTime, end: DateTime) -> list[DateTim
     if end <= start:
         return []
     with Session(engine) as session:
-        statement = select(Telemetry.created_at).where(
-            Telemetry.base_id == base_id,
-            Telemetry.created_at >= start,
-            Telemetry.created_at < end,
+        # use integer microseconds so SQLite's date rounding cannot cross slot boundaries
+        seconds = func.strftime('%s', func.substr(Telemetry.created_at, 1, 19)).cast(
+            sqlalchemy.Integer
         )
-        # stream only timestamps; SQLite returns the stored UTC times without tzinfo
-        return sorted(
-            {
-                start + ((stamp.replace(tzinfo=TimeZone.utc) - start) // slot) * slot
-                for stamp in session.exec(statement).yield_per(1000)
-            }
+        microseconds = func.substr(Telemetry.created_at, 21, 6).cast(sqlalchemy.Integer)
+        elapsed = (seconds - int(start.replace(microsecond=0).timestamp())) * 1_000_000
+        slot_index = ((elapsed + microseconds - start.microsecond) // 600_000_000).label('slot')
+        statement = (
+            select(slot_index)
+            .where(
+                Telemetry.base_id == base_id,
+                Telemetry.created_at >= start,
+                Telemetry.created_at < end,
+            )
+            .distinct()
+            .order_by(slot_index)
         )
+        return [start + index * slot for index in session.exec(statement).yield_per(1000)]
 
 
 def uptime_permille(
