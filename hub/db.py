@@ -997,69 +997,6 @@ def finish_task_result(
 
 
 ###
-### UPnP
-###
-
-
-def get_upnp_discovery_task(base_id: int) -> BaseTask | None:
-    """Return the latest UPnP query, including a queued or unfinished one."""
-    with Session(engine) as session:
-        statement = (
-            select(BaseTask)
-            .where(BaseTask.base_id == base_id, BaseTask.method == 'discover_upnp')
-            .order_by(BaseTask.id.desc())
-            .limit(1)
-        )
-        return session.exec(statement).first()
-
-
-def set_upnp_igd_result(base_id: int, upnp_igd_url: str) -> None:
-    """Store a completed UPnP discovery result and its completion time."""
-    with Session(engine) as session:
-        base = session.get(Base, base_id)
-        if base is None:
-            raise Berror(f"B60562 base {base_id} not found")
-        base.upnp_igd_url = upnp_igd_url
-        base.upnp_igd_date = DateTime.now(TimeZone.utc)
-        session.add(base)
-        session.commit()
-
-
-def timeout_upnp_discovery(task_id: int, base_id: int) -> bool:
-    """Fail an unfinished UPnP discovery task. Return true iff it was unfinished."""
-    now = DateTime.now(TimeZone.utc)
-    with Session(engine) as session:
-        task = session.get(BaseTask, task_id)
-        if task is None or task.base_id != base_id or task.method != 'discover_upnp':
-            raise Berror(f"B60563 invalid UPnP discovery task {task_id}")
-        statement = (
-            sqlalchemy.update(BaseTask)
-            .where(BaseTask.id == task_id)
-            .where(BaseTask.base_id == base_id)
-            .where(
-                BaseTask.status.in_(
-                    [BaseTaskStatus.QUEUED, BaseTaskStatus.ASSIGNED],
-                ),
-            )
-            .values(status=BaseTaskStatus.FAILED, finished_at=now)
-        )
-        result = session.exec(statement)
-        if result.rowcount != 1:
-            session.rollback()
-            return False
-        newer_query = select(BaseTask.id).where(  # two discovery tasks can coexist
-            BaseTask.base_id == base_id, BaseTask.method == 'discover_upnp', BaseTask.id > task_id
-        )
-        session.exec(
-            update(Base)
-            .where(Base.id == base_id, ~newer_query.exists())
-            .values(upnp_igd_url='failed', upnp_igd_date=now)
-        )
-        session.commit()
-        return True
-
-
-###
 ### DB table Telemetry - health data for bases
 ###
 

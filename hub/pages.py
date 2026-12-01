@@ -3,12 +3,12 @@ from datetime import datetime as DateTime, timedelta as TimeDelta, timezone as T
 import fastapi
 import json
 import logging
-import urllib.parse
 from fastapi.responses import JSONResponse
 from nicegui import app, ui, Client
 import hub.api as api
 import hub.uif as uif
 import hub.db as db
+import hub.door as door
 import hub.heatmap as heatmap
 import hub.login_key as lk
 import hub.auth as auth
@@ -314,7 +314,7 @@ def home(client: Client):
         try:
             db.delete_base(card['id'])
             api.base_adoption_changed.emit(card['id'])
-            api.base_upnp_changed.emit(card['id'])
+            door.base_upnp_changed.emit(card['id'])
             nonlocal cards
             cards = build_rows()
             render_cards()
@@ -340,7 +340,6 @@ def home(client: Client):
 adopt6e_frames = '⠃⠆⠒⠰⠤⠆⠇⠖⠲⠴⠦⠇'
 adopt6e_frame = 0
 adopt6e_watchers = dict()
-upnp_watchers = dict()
 
 
 def refresh_adoption_animations():
@@ -349,17 +348,11 @@ def refresh_adoption_animations():
     # one timer and one emission per base, even with several setup tabs open
     for base_id in {bid for bid, visible in adopt6e_watchers.values() if visible()}:
         api.base_adoption_changed.emit(base_id)
-    for base_id in {bid for bid, visible in upnp_watchers.values() if visible()}:
-        api.base_upnp_changed.emit(base_id)
-
-
-def refresh_upnp_result_ages():
-    for base_id in {bid for bid, visible in upnp_watchers.values() if visible(pending=False)}:
-        api.base_upnp_changed.emit(base_id)
+    door.refresh_upnp_animations()
 
 
 app.timer(1, refresh_adoption_animations, immediate=False)  # animate visible pending setup statuses
-app.timer(30, refresh_upnp_result_ages, immediate=False)  # refresh completed checks' relative ages
+app.timer(30, door.refresh_upnp_result_ages, immediate=False)  # completed checks' relative ages
 
 
 @app.post('/setup/{subd}/adopt5c_code', dependencies=[fastapi.Depends(csrf.require_same_origin)])
@@ -595,111 +588,24 @@ def setup(client: Client, subd: str):
             )
         )
 
-    upnp_status_label = None
-    upnp_pending = False
-
-    def upnp_result_text(current_base: db.Base) -> str:
-        result = current_base.upnp_igd_url
-        messages = adopt_idelem['messages']['door_upnp_status']
-        if result in ('', 'untried'):
-            return messages['untried']
-        available = (
-            result.startswith(('http://', 'https://')) and urllib.parse.urlsplit(result).hostname
-        )
-        if available:
-            status = 'available'
-        elif result == 'unavailable':  # no UPnP
-            status = 'unavailable'
-        else:
-            status = 'failed'  # UPnP availability unknown
-        attempted = current_base.upnp_igd_date
-        if attempted.tzinfo is None:
-            attempted = attempted.replace(tzinfo=TimeZone.utc)
-        d = uif.human_duration(DateTime.now(TimeZone.utc) - attempted, positive_only=True)
-        return messages[status].format(duration="just now" if d == '–' else f"{d} ago")
-
-    def on_upnp_status_refresh(changed_base_id):
-        nonlocal upnp_pending
-        obj = upnp_status_label
-        if obj is None or obj.is_deleted or changed_base_id != base.id:
-            return
-        with db.base_by_subd(subd, aid) as current_base:
-            if current_base is None:
-                upnp_pending = False
-                set_activity_status(obj, "The base router could not be found.", False)
-                return
-        messages = adopt_idelem['messages']['door_upnp_status']
-        if current_base.adopt_state() < 'adopt6e':
-            upnp_pending = False
-            set_activity_status(obj, messages['not_connected'], False)
-            return
-        task = db.get_upnp_discovery_task(base.id)
-        upnp_pending = task is not None and task.status in (
-            db.BaseTaskStatus.QUEUED,
-            db.BaseTaskStatus.ASSIGNED,
-        )
-        if upnp_pending:
-            message = messages['checking']
-        else:
-            message = upnp_result_text(current_base)
-        set_activity_status(obj, message, upnp_pending)
-
-    def door_way(value=None):
-        methods = {
-            'UPnP': db.DoorType.UPNP,
-            'Manual': db.DoorType.MANUAL,
-            'Swap routers': db.DoorType.DIRECT,
-            'Skip': db.DoorType.NONE,
-        }
-        with db.base_by_subd(subd, aid) as current_base:
-            if current_base is None:
-                return None
-            if value is not None:
-                current_base.door_way = methods[value]
-            return {method: label for label, method in methods.items()}.get(current_base.door_way)
-
-    def check_upnp(again=False):
-        with db.base_by_subd(subd, aid) as current_base:
-            should_discover = current_base is not None and (
-                again or current_base.door_way == db.DoorType.UPNP
-            )
-        if should_discover:
-            api.discover_upnp(current_base, again=again)
-        on_upnp_status_refresh(base.id)
-
-    def set_upnp_status_label(obj):
-        nonlocal upnp_status_label
-        upnp_status_label = obj
-
-    def is_upnp_step_open():
-        return (
-            upnp_status_label is not None
-            and not upnp_status_label.is_deleted
-            and tabs.value == 'adopt'
-            and any(
-                isinstance(parent, ui.stepper) and parent.value == 'door_upnp'
-                for parent in upnp_status_label.ancestors()
-            )
-        )
-
-    def on_upnp_adoption_refresh(changed_base_id):
-        if changed_base_id == base.id and is_upnp_step_open():
-            check_upnp()
+    door_setup = door.UpnpSetup(
+        client,
+        base,
+        aid,
+        lambda: adopt_idelem['messages']['door_upnp_status'],
+        lambda: tabs.value == 'adopt',
+        set_activity_status,
+    )
 
     def on_adopt_path_change(path):
         db.set_setup_ui_path(base.id, path)
-        if is_upnp_step_open():
-            check_upnp()
+        if door_setup.is_upnp_step_open():
+            door_setup.check_upnp()
 
     def on_tab_change(e):
-        if e.value == 'adopt' and is_upnp_step_open():
-            check_upnp()
+        if e.value == 'adopt' and door_setup.is_upnp_step_open():
+            door_setup.check_upnp()
 
-    def upnp_status_visible(*, pending=True):
-        return upnp_pending == pending and client.has_socket_connection and is_upnp_step_open()
-
-    upnp_watchers[client.id] = (base.id, upnp_status_visible)
-    client.on_delete(lambda: upnp_watchers.pop(client.id, None))
     adopt6e_watchers[client.id] = (base.id, adoption_status_visible)
     client.on_delete(lambda: adopt6e_watchers.pop(client.id, None))
     idelem_lambdas = {
@@ -707,14 +613,14 @@ def setup(client: Client, subd: str):
         'adopt5c_code': set_adopt5c_code,
         'adopt5c_code_time': set_adopt5c_code_time_label,
         'adopt6e_status': set_adopt6e_label,
-        'door_upnp_status': set_upnp_status_label,
+        'door_upnp_status': door_setup.set_upnp_status_label,
     }
     # subscribe before reading, so a ping during page creation cannot be missed
     api.base_adoption_changed.subscribe(on_adopt6e_status_refresh)
     api.base_adoption_changed.subscribe(on_adopt5c_code_time_refresh)
-    api.base_adoption_changed.subscribe(on_upnp_adoption_refresh)
+    api.base_adoption_changed.subscribe(door_setup.on_upnp_adoption_refresh)
     api.adopt5c_code_time_left.subscribe(on_adopt5c_code_time_refresh)
-    api.base_upnp_changed.subscribe(on_upnp_status_refresh)
+    door.base_upnp_changed.subscribe(door_setup.on_upnp_status_refresh)
     adopt5c_code_timer = ui.timer(
         10, lambda: api.adopt5c_code_time_left.emit(base.id), active=False
     )
@@ -743,7 +649,7 @@ def setup(client: Client, subd: str):
             ),
         ).on(
             'click',
-            lambda: check_upnp(again=True),
+            lambda: door_setup.check_upnp(again=True),
             js_handler=(
                 '(e) => { const a = e.target.closest("a"); '
                 'if (a && a.getAttribute("href") === "#door_upnp_again") '
@@ -755,12 +661,12 @@ def setup(client: Client, subd: str):
                 idelem_lambdas,
                 initial_path=base.setup_ui_path,
                 on_path_change=on_adopt_path_change,
-                radio_accessors={'door_method': door_way},
+                radio_accessors={'door_method': door_setup.door_way},
             )
             restoring_step = False
             on_adopt6e_status_refresh(base.id)
-            if upnp_status_label is not None:
-                check_upnp()
+            if door_setup.upnp_status_label is not None:
+                door_setup.check_upnp()
         with ui.tab_panel('status'):
             uif.render_stepper('enable')
             render_add_devices()
