@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import fastapi_jsonrpc as jsonrpc
 from fastapi.staticfiles import StaticFiles
 import logging.config
@@ -602,6 +603,10 @@ def entry_point():
             favicon='hub/ui/img/favicon.png',
             dark=None,  # None → follow OS setting for dark mode
         )
+        # ui.run_with() already starts and stops NiceGUI; prevent fastapi-jsonrpc from starting
+        # ... and stopping it a second time;
+        # ... fixes "RuntimeError: cannot reuse already awaited coroutine" at ctrl-C shutdown
+        nicegui.app.router.lifespan_context = lambda _: contextlib.nullcontext()
         uvicorn_config = uvicorn.Config(
             SiteCodeApp(server_app, conf.get('frontend.site_code')),
             host=conf.get('backend.ip'),
