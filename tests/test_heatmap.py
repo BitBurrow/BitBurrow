@@ -1,7 +1,6 @@
 import asyncio
 from datetime import datetime as DateTime, timedelta as TimeDelta, timezone as TimeZone
 import os
-from types import SimpleNamespace
 import pytest
 from nicegui import core, events, ui
 from sqlalchemy.pool import StaticPool
@@ -130,12 +129,6 @@ def trigger(element, event_type, args=None):
             events.handle_event(listener.handler, args)
 
 
-async def resize(container, width, rem=16):
-    observer = next(node for node in container.descendants() if node.tag == 'q-resize-observer')
-    handler = next(iter(observer._event_listeners.values())).handler
-    await handler(SimpleNamespace(args={'width': width, 'rem': rem}))
-
-
 def test_grid_supports_other_metrics_and_arbitrary_dimensions():
     intervals = []
     selected = []
@@ -164,8 +157,8 @@ def test_grid_supports_other_metrics_and_arbitrary_dimensions():
         assert intervals[0] == (day, day + TimeDelta(seconds=75))
         assert intervals[-1][1] == day + TimeDelta(minutes=18, seconds=45)
         assert all(left[1] == right[0] for left, right in zip(intervals, intervals[1:]))
-        assert squares[0].style['grid-column'] == '2'
-        assert squares[-1].style['grid-column'] == '6'
+        assert squares[0].style['grid-column'] == '-6'
+        assert squares[-1].style['grid-column'] == '-2'
         assert squares[-1].style['grid-row'] == '4'
         assert {square.style['background-color'] for square in squares} == {
             color for _, color, _ in colors
@@ -318,10 +311,9 @@ def test_calendar_and_day_layouts(monkeypatch):
                 now=day + TimeDelta(days=22),
             )
         try:
-            assert not grids(container)
             assert len(container._event_listeners) == 1
-            await resize(container, 156.8)  # Exactly ten week columns at a 16px root font.
             grid = grids(container)[0]
+            assert len(cells(grid)) == heatmap.max_weeks * 7
             assert [
                 node.text
                 for node in grid.default_slot.children
@@ -332,10 +324,7 @@ def test_calendar_and_day_layouts(monkeypatch):
                 for node in grid.default_slot.children
                 if node.style.get('grid-row') == '1'
             ]
-            assert headers == [
-                ('Oct', '4'),
-                ('Nov', '8'),
-            ]  # The first partial September has no label.
+            assert headers[-2:] == [('Oct', '-9'), ('Nov', '-5')]
             readout = next(
                 node for node in container.descendants() if node.props.get('role') == 'status'
             )
@@ -363,15 +352,8 @@ def test_calendar_and_day_layouts(monkeypatch):
                 for node in container.client.layout.descendants()
                 if isinstance(node, ui.dialog)
             )
-            for width, rem, count in [
-                (344.96, 16, 24),
-                (344, 16, 12),
-                (183.68, 16, 12),
-                (112, 16, 6),
-                (431.2, 20, 24),
-            ]:
-                await resize(dialog, width, rem)
-                detail = grids(dialog)[0]
+            hourly, pairs = grids(dialog)
+            for detail, count in [(hourly, 24), (pairs, 12)]:
                 assert len(cells(detail)) == count * 6
                 labels = [
                     node.text
@@ -387,27 +369,9 @@ def test_calendar_and_day_layouts(monkeypatch):
                     assert labels == [f'{hour:02d}' for hour in range(0, 24, 2)]
                     assert rows == [':00', ':10', ':20', ':30', ':40', ':50']
                 else:
-                    assert labels == (
-                        ['00', '04', '08', '12', '16', '20'] if count == 12 else ['12', '16', '20']
-                    )
+                    assert labels == ['00', '04', '08', '12', '16', '20']
                     assert rows == [':00', ':20', ':40', ':00', ':20', ':40']
-                # No re-render if the resulting column count is unchanged.
-                await resize(dialog, width, rem)
-                assert grids(dialog)[0] is detail
-            await resize(container, 544)
             assert dialog.value and not dialog.is_deleted
-            assert readout.is_deleted
-            assert all(
-                square.props['aria-pressed'] == 'false' for square in cells(grids(container)[0])
-            )
-            assert len(container._event_listeners) == 1
-            current = cells(grids(container)[0])[0]
-            trigger(current, 'focus')
-            current_readout = next(
-                node for node in container.descendants() if node.props.get('role') == 'status'
-            )
-            trigger(container, 'click')
-            assert current.props['aria-pressed'] == 'false' and current_readout.text == ''
         finally:
             container.delete()
 
@@ -433,7 +397,6 @@ def test_uptime_dialog_uses_real_samples_and_keeps_empty_slots_blank(database, m
         with container:
             heatmap.render_uptime(1)
         try:
-            await resize(container, 544)
             squares = cells(grids(container)[0])
             assert len(squares) == 1
             trigger(squares[0], 'click')
@@ -442,31 +405,31 @@ def test_uptime_dialog_uses_real_samples_and_keeps_empty_slots_blank(database, m
                 for node in container.client.layout.descendants()
                 if isinstance(node, ui.dialog)
             )
-            await resize(dialog, 256)
             assert any(
                 isinstance(node, ui.label) and node.text == '21.4% uptime'
                 for node in dialog.descendants()
             )
-            titles = [square.props['title'] for square in cells(grids(dialog)[0])]
-            assert len(titles) == 8
-            readout = next(
-                node for node in dialog.descendants() if node.props.get('role') == 'status'
-            )
-            for square in cells(grids(dialog)[0]):
+            hourly, pairs = grids(dialog)
+            assert (len(cells(hourly)), len(cells(pairs))) == (14, 8)
+            squares = cells(hourly) + cells(pairs)
+            readouts = {
+                node.html_id: node
+                for node in dialog.descendants()
+                if node.props.get('role') == 'status'
+            }
+            for square in squares:
+                readout = readouts[square.props['aria-controls']]
                 trigger(square, 'click')
                 assert readout.text == square.props['aria-label']
                 assert square.props['aria-pressed'] == 'true'
-                assert (
-                    sum(cell.props['aria-pressed'] == 'true' for cell in cells(grids(dialog)[0]))
-                    == 1
-                )
+                assert sum(cell.props['aria-pressed'] == 'true' for cell in squares) == 1
             card = next(node for node in readout.ancestors() if isinstance(node, ui.card))
             assert len(card._event_listeners) == 1
             trigger(card, 'click', square.props['data-heatmap-cell'])
             assert square.props['aria-pressed'] == 'true'
             trigger(card, 'click')
-            assert readout.text == ''
-            assert all(cell.props['aria-pressed'] == 'false' for cell in cells(grids(dialog)[0]))
+            assert all(label.text == '' for label in readouts.values())
+            assert all(cell.props['aria-pressed'] == 'false' for cell in squares)
         finally:
             container.delete()
 

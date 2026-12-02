@@ -1,4 +1,5 @@
 from datetime import datetime as DateTime, timedelta as TimeDelta, timezone as TimeZone
+import functools
 from nicegui import ui
 import hub.db as db
 
@@ -6,6 +7,7 @@ cell_size = 0.64  # all dimensions are in rem
 gap = 0.2
 label_width = 1.4
 label_height = 1.0
+max_weeks = int((36 - label_width) / (cell_size + gap))  # max-w-xl cards are at most 36rem wide
 grid_style = f'gap: {gap}rem; font-size: 0.56rem; line-height: 0.8rem; margin-bottom: 0.4rem'
 container_style = 'gap: 0.4rem; font-size: 0.6rem'
 uptime_colors = (
@@ -17,6 +19,31 @@ uptime_colors = (
 )
 
 
+def grid_width(columns: int) -> str:
+    # allow for subpixel rounding when the last column fits exactly
+    return f'calc({label_width + columns * (cell_size + gap):g}rem - 0.02px)'
+
+
+ui.add_css(  # each narrower breakpoint hides one more column from the left
+    f'''
+    .heatmap-container {{ container: heatmap / inline-size }}
+    .heatmap-heading::after {{ content: " · past {max_weeks} weeks" }}
+    @container heatmap (width < {grid_width(24)}) {{ .heatmap-hours {{ display: none }} }}
+    @container heatmap (width >= {grid_width(24)}) {{ .heatmap-pairs {{ display: none }} }}
+    '''
+    + ''.join(
+        f'@container heatmap (width < {grid_width(n)}) {{'
+        f'.heatmap-grid {{ --heatmap-columns: {n - 1} }}'
+        f'.heatmap-heading::after {{ content: " · past {n - 1} week{"s" if n > 2 else ""}" }}'
+        f'.heatmap-col-{n} {{ display: none }}'
+        f'.heatmap-grid:has(.heatmap-col-{n}[aria-pressed=true]) ~ [role=status] '
+        '{ visibility: hidden } }'
+        for n in range(max_weeks, 1, -1)
+    ),
+    shared=True,
+)
+
+
 class CellDetails:
     """Pair cell details with a selection that can be dismissed from its card."""
 
@@ -24,7 +51,6 @@ class CellDetails:
         self.square: ui.element | None = None
         self.label: ui.label | None = None
         if dismiss_on is not None:
-            # bind once when the card is built; resizing only rebuilds its grid and readout
             dismiss_on.on(
                 'click.capture',
                 self.on_card_click,
@@ -60,13 +86,13 @@ class CellDetails:
         if self.label is None or e.args != self.label.html_id:
             self.clear()
 
-    def select(self, e) -> None:
+    def select(self, label: ui.label, e) -> None:
         self.clear()
         self.square = e.sender
         self.square.style('box-shadow: 0 0 0 2px white, 0 0 0 6px #2563eb; z-index: 1')
         self.square.props['aria-pressed'] = 'true'
-        if self.label is not None:
-            self.label.set_text(self.square.props['aria-label'])
+        self.label = label
+        label.set_text(self.square.props['aria-label'])
 
 
 def render_grid(
@@ -92,16 +118,21 @@ def render_grid(
         raise ValueError("Heatmaps need positive dimensions, a positive duration, and colors")
     details = details or CellDetails()
     squares = []
+    tracks = f'min({columns}, var(--heatmap-columns, {columns}))'
     with ui.grid(
-        columns=f'{label_width}rem repeat({columns}, {cell_size}rem)',
+        columns=f'{label_width}rem repeat({tracks}, {cell_size}rem)',
         rows=f'{label_height}rem repeat({rows}, {cell_size}rem)',
-    ).style(grid_style):
+    ).classes('heatmap-grid').style(grid_style):
         for row, label in enumerate(row_labels, 2):
             ui.label(label).style(f'grid-column: 1; grid-row: {row}')
         for column in range(columns):
+            # count grid lines from the right so the newest column stays in view
+            from_right = columns - column
+            position = f'grid-column: {-from_right - 1}'
+            column_class = f'heatmap-col-{from_right}'
             column_start = start + column * rows * cell_duration
             if label := column_label(column_start):
-                ui.label(label).style(f'grid-column: {column + 2}; grid-row: 1')
+                ui.label(label).classes(column_class).style(f'{position}; grid-row: 1')
             for row in range(rows):
                 begin = column_start + row * cell_duration
                 end = begin + cell_duration
@@ -114,12 +145,12 @@ def render_grid(
                 square = (
                     ui.element('button')
                     .classes(
-                        'rounded-sm cursor-pointer focus-visible:outline '
+                        f'{column_class} rounded-sm cursor-pointer focus-visible:outline '
                         'focus-visible:outline-2 focus-visible:outline-offset-2'
                     )
                     .props('type=button')
                     .style(
-                        f'grid-column: {column + 2}; grid-row: {row + 2}; '
+                        f'{position}; grid-row: {row + 2}; '
                         f'background-color: {color}; padding: 0; border: 0'
                     )
                 )
@@ -135,6 +166,7 @@ def render_grid(
                     )
                     ui.label(label)
     readout = details.render_label()
+    select = functools.partial(details.select, readout)  # each day layout has its own readout
     for square, begin in squares:
         square.props.update(
             {
@@ -144,42 +176,10 @@ def render_grid(
             }
         )
         # handle clicks as well as focus: touch browsers need not focus tapped buttons
-        square.on('click', details.select, args=[])
-        square.on('focus', details.select, args=[])
+        square.on('click', select, args=[])
+        square.on('focus', select, args=[])
         if on_select:
             square.on('click', lambda _, time=begin: on_select(time), args=[])
-
-
-def responsive(render, choose_columns=lambda capacity: capacity) -> None:
-    """Render only after measuring the container, and again when its column count changes."""
-    columns = 0
-
-    @ui.refreshable
-    def draw() -> None:
-        if columns:
-            render(columns)
-
-    async def on_resize(e) -> None:
-        nonlocal columns
-        if e.args['width'] <= 0:
-            return
-        width = e.args['width'] / e.args['rem']
-        capacity = max(1, int((width - label_width) / (cell_size + gap) + 1e-9))
-        new_columns = choose_columns(capacity)
-        if new_columns != columns:
-            columns = new_columns
-            await draw.refresh()
-
-    with ui.column().classes('w-full min-w-0 gap-0'):
-        ui.element('q-resize-observer').props('debounce=200').on(
-            'resize',
-            on_resize,
-            js_handler='''(size) => emit({
-                width: size.width,
-                rem: parseFloat(getComputedStyle(document.documentElement).fontSize)
-            })''',
-        )
-        draw()
 
 
 def show_day(dialog, title: str, start: DateTime, sample, colors) -> None:
@@ -187,9 +187,8 @@ def show_day(dialog, title: str, start: DateTime, sample, colors) -> None:
         hours_per_column = 1 if columns == 24 else 2
         minutes = 10 * hours_per_column
         step = TimeDelta(minutes=minutes)
-        first = start + TimeDelta(days=1) - columns * 6 * step
         render_grid(
-            first,
+            start,
             columns,
             step,
             [f':{row * minutes % 60:02d}' for row in range(6)],
@@ -206,8 +205,10 @@ def show_day(dialog, title: str, start: DateTime, sample, colors) -> None:
         ui.label(f"{start:%Y-%m-%d} · UTC").classes('text-subtitle2')
         if (result := sample(start, start + TimeDelta(days=1))) is not None:
             ui.label(result[1]).classes('w-full whitespace-normal break-words text-caption')
-        # narrow views keep whole hour pairs, showing the latest pairs when necessary
-        responsive(render, lambda capacity: 24 if capacity >= 24 else min(12, capacity))
+        with ui.element('div').classes('heatmap-container w-full min-w-0'):
+            for columns, layout in [(24, 'heatmap-hours'), (12, 'heatmap-pairs')]:
+                with ui.element('div').classes(layout):
+                    render(columns)
         ui.button("Close", on_click=dialog.close).props('flat').classes('self-end')
     dialog.open()
 
@@ -216,32 +217,30 @@ def render_calendar(title: str, sample, colors, now: DateTime) -> None:
     """Show a responsive calendar and day dialog for any interval-sampling metric."""
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    def render(weeks: int) -> None:
-        heading.set_text(f"{title} · past {weeks} weeks")
-        start = today - TimeDelta(days=(today.weekday() + 1) % 7, weeks=weeks - 1)
-        render_grid(
-            start,
-            weeks,
-            TimeDelta(days=1),
-            ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"),
-            # a month's first Sunday starts the column containing its 7th day
-            lambda time: time.strftime('%b') if time.day <= 7 else '',
-            sample,
-            colors,
-            on_select=lambda day: show_day(dialog, title, day, sample, colors),
-            show_legend=True,
-            details=details,
-        )
-
-    with ui.column().classes('w-full min-w-0').style(container_style) as container:
+    start = today - TimeDelta(days=(today.weekday() + 1) % 7, weeks=max_weeks - 1)
+    with ui.column().classes('heatmap-container w-full min-w-0').style(
+        container_style
+    ) as container:
         card = next(
             (node for node in container.ancestors() if isinstance(node, ui.card)), container
         )
         details = CellDetails(card)
-        dialog = ui.dialog()  # keep the dialog alive when the calendar is refreshed
-        with ui.row().classes('w-full items-baseline justify-between').style(f'gap: {gap}rem'):
-            heading = ui.label(title)
-        responsive(render)
+        dialog = ui.dialog()
+        ui.label(title).classes('heatmap-heading')
+        with ui.column().classes('w-full min-w-0 gap-0'):
+            render_grid(
+                start,
+                max_weeks,
+                TimeDelta(days=1),
+                ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"),
+                # a month's first Sunday starts the column containing its 7th day
+                lambda time: time.strftime('%b') if time.day <= 7 else '',
+                sample,
+                colors,
+                on_select=lambda day: show_day(dialog, title, day, sample, colors),
+                show_legend=True,
+                details=details,
+            )
 
 
 def render_uptime(base_id: int) -> None:
