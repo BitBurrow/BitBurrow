@@ -439,16 +439,19 @@ class UpnpSetup:
         self.set_activity_status(obj, message, self.upnp_pending)
 
     def door_way(self, value=None):
-        methods = {
+        methods = {  # must match YAML; search: tag_door_method_list
             'UPnP': db.DoorType.UPNP,
             'Manual': db.DoorType.MANUAL,
-            'Swap routers': db.DoorType.DIRECT,
+            'Replace': db.DoorType.DIRECT,
             'Skip': db.DoorType.NONE,
         }
         with db.base_by_subd(self.base.subd, self.aid) as current_base:
             if current_base is None:
                 return None
             if value is not None:
+                if value not in methods:
+                    logger.error(f"B91554 missing method {value!r}; search: tag_door_method_list")
+                    return None  # leave the saved choice unchanged
                 current_base.door_way = methods[value]
             return {method: label for label, method in methods.items()}.get(current_base.door_way)
 

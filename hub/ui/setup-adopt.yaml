@@ -246,12 +246,12 @@ steps:
   id: adopt6e
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next
   title: Choose an external access method
-  md: |-
+  md: |-  # bold labels below must match door.py:door_way():methods; search: tag_door_method_list
     Choose how you want to enable trusted devices elsewhere on the internet to connect
     to this base router. If you are unsure, try UPnP.
 
-    * ( ) ** UPnP**: 👍 If available, this is the easiest.
-    * ( ) ** Manual**: 🔨 Configure UDP port forwarding manually on the upstream router.
+    * ( ) **UPnP**: 👍 If available, this is the easiest.
+    * ( ) **Manual**: 🔨 Configure UDP port forwarding manually on the upstream router.
     * ( ) **Replace**: 🌐 Replace your existing router with this new base router as your
       primary router.
     * ( ) **Skip**: 🛇 Don't enable other devices to connect at this time.
@@ -262,14 +262,26 @@ steps:
     {{ label(id='door_upnp_status', text='') }}
   id: door_upnp
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Manual
-  title: Work-in-progress
-  md: Work in progress ...
+  title: Enter port
+  md: Below, enter the base router UDP port to use for in-bound connections.
   id: door_manual
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Replace
-  title: Work-in-progress
-  md: Work in progress ...
+  title: Check router set-up
+  md: |-
+    Have you already set up this base router as your primary router?
+
+    * ( ) **Yes**
+    * ( ) **No**
+  id: door_replace
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Replace/Yes
+  title: Enter port
+  md: Below, enter the base router UDP port to use for in-bound connections.
   id: door_public_ip
+- path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Replace/No
+  title: Replace your router
+  md: Set up your new base router as your primary router.
+  id: door_replacing
 - path: /Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Next/Skip
-  title: Work-in-progress
-  md: Work in progress ...
+  title: Done
+  md: Return to the [home page](/home).
   id: door_skip
