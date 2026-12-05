@@ -425,13 +425,6 @@ oldest_compatible_base_epoch = 31  # first base epoch requesting '/<cver>/base/t
 update_timeout = TimeDelta(minutes=20)
 
 
-class DoorType(enum.Enum):  # method selected for in-bound UDP
-    UPNP = 10  # open an inbound port via UPnP
-    MANUAL = 20  # user will set up port forwarding
-    DIRECT = 30  # port forwarding not needed
-    NONE = 40  # in-bound UDP not used
-
-
 class Base(SQLModel, table=True):
     id: int | None = Field(primary_key=True, default=None)
     account_id: int | None = Field(index=True, foreign_key='account.id')  # base admin--manager
@@ -449,8 +442,13 @@ class Base(SQLModel, table=True):
     account: Account | None = Relationship(back_populates='bases')
     file_xver: str = default_xver  # last confirmed base release version
     platform: Platform | None = None
-    setup_ui_path: str = ''  # path of last-active step in 'setup-adopt.yaml'; '' means root
-    door_way: DoorType = DoorType.NONE  # for base router interface $(ip route show default)
+    # save these 2 via set_setup_...(); SQLAlchemy does not track in-place JSON list edits
+    setup_route: list[str] = Field(  # user's step in focus and path getting there
+        sa_column=Column(JSON, nullable=False, server_default='[]'), default_factory=list
+    )
+    setup_step_selections: dict[str, str] = Field(
+        sa_column=Column(JSON, nullable=False, server_default='{}'), default_factory=dict
+    )
     upnp_igd_url: str = 'untried'  # UPnP control URL or r'^(untried|unavailable|failed)$'
     upnp_igd_date: DateTime = Field(  # date of last UPnP discovery attempt
         sa_column=Column(sqlalchemy.DateTime(timezone=True)),
@@ -487,9 +485,17 @@ class Base(SQLModel, table=True):
                 return "adopt6e"  # OTT cleared
 
 
-def set_setup_ui_path(base_id: int, path: str) -> None:
+def set_setup_route(base_id: int, route: list[str]) -> None:
     with Session(engine) as session:
-        session.exec(update(Base).where(Base.id == base_id).values(setup_ui_path=path))
+        session.exec(update(Base).where(Base.id == base_id).values(setup_route=route))
+        session.commit()
+
+
+def set_setup_step_selection(base_id: int, step_id: str, target: str) -> None:
+    with Session(engine) as session:
+        if base := session.get(Base, base_id):
+            # replace the JSON object so SQLAlchemy detects the change
+            base.setup_step_selections = {**base.setup_step_selections, step_id: target}
         session.commit()
 
 

@@ -653,219 +653,306 @@ def split_radio_markdown(md: str, step_id: str):
     return ''.join(before_lines), choices, ''.join(after_lines)
 
 
-def load_stepper_data(yaml_path: str):
-    with open(yaml_path, 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f)
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get('pre_md'), str)
-        or not isinstance(data.get('steps'), list)
-    ):
-        raise Berror(f"B82173 invalid stepper data in {yaml_path}")
-    all_steps = data['steps']
-    path_map = dict()
+def validate_stepper_data(data, yaml_path):
+    if not isinstance(data, dict):
+        raise Berror(f"B82174 root level must be dict in {yaml_path}")
+    if not isinstance(data.get('pre_md'), str):
+        raise Berror(f"B82175 'pre_md' must be type str in {yaml_path}")
+    if not isinstance(data.get('flows'), list):
+        raise Berror(f"B82176 'flows' must be type list in {yaml_path}")
+    if len(data['flows']) < 1:
+        raise Berror(f"B82177 'flows' must contain at least 1 flow in {yaml_path}")
+    flows = data['flows']
+    flows_by_id = dict()
     id_map = dict()
-    required_fields = ('path', 'title', 'md', 'id')
-    for s in all_steps:
-        if not isinstance(s, dict) or not all(
-            isinstance(s.get(field), str) for field in required_fields
-        ):
-            raise Berror(f"B26754 invalid step in {yaml_path}")
-        help_data = s.get('help')
-        if help_data is not None and (
-            not isinstance(help_data, dict)
-            or not all(isinstance(help_data.get(field), str) for field in ('title', 'md'))
-        ):
-            raise Berror(f"B45317 invalid step help in {yaml_path}")
-        path = s['path']
-        step_id = s['id']
-        if not step_id or step_id == 'pre_md':
-            raise Berror(f"B85146 invalid id {step_id!r} in {yaml_path}")
-        if path and not path.startswith('/'):
-            raise Berror(f"B41603 path {path!r} in {yaml_path} must start with '/'")
-        if path in path_map:
-            raise Berror(f"B19389 duplicate path '{path}' in {yaml_path}")
-        if step_id in id_map:
-            raise Berror(f"B33451 duplicate id '{step_id}' in {yaml_path}")
-        path_map[path] = s
-        id_map[step_id] = s
-        radio_before, radio_choices, radio_after = split_radio_markdown(s['md'], step_id)
-        s['radio_before'] = radio_before
-        s['radio_choices'] = radio_choices
-        s['radio_after'] = radio_after
-    if '' not in path_map:  # '' means root (not '/')
-        raise Berror(f"B50427 root path is missing in {yaml_path}")
-    for s in all_steps:
-        if not s['path']:  # root has no parent
+    for flow in flows:
+        if not isinstance(flow, list) or not flow:
+            raise Berror(f"B50427 empty or invalid flow in {yaml_path}")
+        for s in flow:
+            if not isinstance(s, dict) or not all(
+                isinstance(s.get(field), str) for field in ('id', 'title', 'md')
+            ):
+                raise Berror(f"B26754 invalid step in {yaml_path}")
+            step_id = s['id']
+            if not step_id or step_id in ('pre_md', 'dialogs', 'messages'):
+                raise Berror(f"B85146 invalid id {step_id!r} in {yaml_path}")
+            if step_id in id_map:
+                raise Berror(f"B33451 duplicate id {step_id!r} in {yaml_path}")
+            id_map[step_id] = s
+            help_data = s.get('help')
+            if help_data is not None and (
+                not isinstance(help_data, dict)
+                or not all(isinstance(help_data.get(field), str) for field in ('title', 'md'))
+            ):
+                raise Berror(f"B45317 invalid step help in {yaml_path}")
+            before, choices, after = split_radio_markdown(s['md'], step_id)
+            s.update(radio_before=before, radio_choices=choices, radio_after=after)
+            labels = [label for label, _ in choices]
+            if len(labels) != len(set(labels)):
+                raise Berror(f"B17350 duplicate radio label in step {step_id!r}")
+            ids = s.get('ids', {})
+            if 'ids' in s and (
+                not isinstance(ids, dict)
+                or not ids
+                or not all(isinstance(k, str) and isinstance(v, str) for k, v in ids.items())
+            ):
+                raise Berror(f"B63925 empty or invalid ids mapping in step {step_id!r}")
+            if len(ids) == 1:
+                if '' not in ids or labels:
+                    raise Berror(f"B71269 step {step_id!r} needs one empty key and no radios")
+            elif set(labels) != set(ids):
+                raise Berror(f"B58641 radio labels do not match ids in step {step_id!r}")
+            if len(set(ids.values())) != len(ids):
+                raise Berror(f"B41603 duplicate ids target in step {step_id!r}")
+        flows_by_id[flow[0]['id']] = flow
+    for s in id_map.values():
+        for target in s.get('ids', {}).values():
+            if target not in flows_by_id:
+                raise Berror(f"B29874 target {target!r} in step {s['id']!r} is not a flow start")
+    reachable_by_flow = dict()
+
+    def verify_no_step_twice(flow_id, route):
+        if flow_id in route:
+            route_str = '/'.join(route + [flow_id]) + '/'
+            raise Berror(f"B05059 recursive flow route {route_str}")
+        if flow_id in reachable_by_flow:
+            return reachable_by_flow[flow_id]
+        reached = {flow_id}
+        for step in flows_by_id[flow_id]:
+            alternatives = set()
+            for sub_id in step.get('ids', {}).values():
+                sub_reached = verify_no_step_twice(sub_id, route + [flow_id])
+                repeated = reached & sub_reached
+                if repeated:
+                    repeated_str = ', '.join(sorted(repeated))
+                    raise Berror(
+                        f"B05060 flow {flow_id!r}, step {step['id']!r} can repeat "
+                        f"previously entered flows: {repeated_str}"
+                    )
+                alternatives.update(sub_reached)
+            # alternative branches may overlap, but later calls must not revisit any of them
+            reached.update(alternatives)
+        reachable_by_flow[flow_id] = reached
+        return reached
+
+    verify_no_step_twice(flows[0][0]['id'], [])
+    return data, flows_by_id, id_map
+
+
+class StepperLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise Berror(f"B19389 duplicate YAML mapping key at line {node.start_mark.line + 1}")
+        return mapping
+
+
+def load_stepper_data(yaml_path: str):
+    try:
+        with open(yaml_path, 'r', encoding='utf-8') as f:
+            data = yaml.load(f, Loader=StepperLoader)
+        return validate_stepper_data(data, yaml_path)
+    except Berror as e:
+        logger.error(str(e))
+    except (yaml.YAMLError, OSError, RecursionError) as e:
+        logger.error(f"B82173 cannot load setup YAML {yaml_path}: {e}")
+        return None
+
+
+def selected_step_flow(step, selections):
+    ids = step.get('ids', {})
+    selected = selections.get(step['id'])
+    if selected in ids.values():
+        return selected
+    if step['radio_choices']:
+        return ids[step['radio_choices'][0][0]]
+    return next(iter(ids.values()), None)
+
+
+def stepper_routes(flows_by_id, route, selections):
+    """Return the valid saved prefix and the full route, without executing step callbacks."""
+    displayed = []
+    retained = 0
+    following_route = True
+    pending = [iter(next(iter(flows_by_id.values())))]
+    while pending:
+        step = next(pending[-1], None)
+        if step is None:
+            pending.pop()  # return to the step after this flow's caller
             continue
-        parent_path = s['path'].rsplit('/', 1)[0]
-        parent = path_map.get(parent_path)
-        if parent is None:
-            raise Berror(f"B29874 parent path {parent_path!r} for {s['path']!r} is missing")
-        parent.setdefault('children', []).append(s)
-        s['parent'] = parent
-    for s in all_steps:
-        children = s.get('children', [])
-        named_children = {c['path'].rsplit('/', 1)[-1]: c for c in children}
-        next_child = named_children.pop('Next', None)
-        if next_child is not None and named_children:
-            raise Berror(f"B63925 step {s['id']!r} mixes a Next path with named paths")
-        radio_labels = [label for label, _ in s['radio_choices']]
-        if len(radio_labels) != len(set(radio_labels)):
-            raise Berror(f"B17350 duplicate radio label in step {s['id']!r}")
-        if radio_labels and set(radio_labels) != set(named_children):
-            missing = [
-                f'{s["path"]}/{label}' if s['path'] else f'/{label}'
-                for label in radio_labels
-                if label not in named_children
-            ]
-            unexpected = [
-                child['path']
-                for label, child in named_children.items()
-                if label not in radio_labels
-            ]
-            raise Berror(
-                f"B58641 radio paths do not match step {s['id']!r}: "
-                f'missing={missing!r}; unexpected={unexpected!r}'
-            )
-        if named_children and not radio_labels:
-            raise Berror(f"B71269 step {s['id']!r} has named paths but no radio buttons")
-        s['radio_children'] = {label: named_children[label] for label in radio_labels}
-    return data, all_steps, path_map, id_map
+        displayed.append(step['id'])
+        if following_route and retained < len(route) and step['id'] == route[retained]:
+            retained += 1
+        else:
+            following_route = False
+        target = selected_step_flow(step, selections)
+        if target is not None:
+            # past branch choices come from the route, including choices skipped via heading clicks
+            if following_route and retained < len(route):
+                if route[retained] in step['ids'].values():
+                    target = route[retained]
+            pending.append(iter(flows_by_id[target]))
+    return route[:retained], displayed
 
 
 def render_stepper(
     stage: str,  # which 'setup-*.yaml'
-    idelem_lambdas: dict = None,  # element ID -> callback
-    initial_path: str = '',
-    on_path_change=None,  # callback invoked with the newly selected path
-    radio_accessors: dict = None,  # step ID -> callback to read or save the radio choice
+    idelem_lambdas: dict = None,  # element ID → read-only callback(element, YAML data)
+    initial_route: list[str] = None,
+    selections: dict = None,
+    on_route_change=None,
+    on_selection_change=None,
+    on_step_change=None,  # (step ID, execute_actions); False only during initialization
+    stepper_data=None,
 ):
+    """Build and initialize the stepper; return the element map or None if loading fails."""
     if idelem_lambdas is None:
         idelem_lambdas = dict()
-    if radio_accessors is None:
-        radio_accessors = dict()
-    yaml_path = os.path.join(util.ui_path, f'setup-{stage}.yaml')
-    data, all_steps, path_map, id_map = load_stepper_data(yaml_path)
-    initial_step = path_map.get('' if initial_path == '' else initial_path, path_map[''])
-    idelem = dict()  # map of maps
-    done_set_contents = dict()
-    radios = dict()
+    if stepper_data is None:
+        yaml_path = os.path.join(util.ui_path, f'setup-{stage}.yaml')
+        stepper_data = load_stepper_data(yaml_path)
+    if stepper_data is None:
+        return None
+    data, flows_by_id, id_map = stepper_data
+    selections = dict(selections or {})
+    initial_route = list(initial_route or [])
+    route, projected = stepper_routes(flows_by_id, initial_route, selections)
+    if discarded := initial_route[len(route) :]:
+        logger.info(f"B50428 discarded invalid setup route suffix: {discarded!r}")
+    route = route or projected[:1]
+    idelem = {step_id: {} for step_id in id_map}
+    idelem.update(pre_md={}, dialogs=data.get('dialogs', {}), messages=data.get('messages', {}))
+    done_set_contents = {}
+    radios = {}
+    next_buttons = {}
+    step_elements = {}
+    displayed = []
+    changing_step = False
 
     def set_contents(step_id):
-        if callback := radio_accessors.get(step_id):
-            radio = radios[step_id]
-            radio.set_value(callback() or next(iter(radio.options)))
         for obj_id, obj in idelem[step_id].items():
             key = (step_id, obj_id)
             callback = idelem_lambdas.get(obj_id)
             if callback is not None and done_set_contents.get(key) is not obj:
-                callback(obj)
+                callback(obj, data)
                 done_set_contents[key] = obj
 
-    idelem['pre_md'] = dict()  # for this section, map for each element ID to its actual object
-    render_markdown_with_ctags(data['pre_md'], idelem['pre_md'], None)  # text above list
-    set_contents('pre_md')
-    for s in all_steps:
-        idelem[s['id']] = dict()
-    selected_radio_values = {
-        step_id: value for step_id, read in radio_accessors.items() if (value := read()) is not None
-    }
-    child = initial_step
-    while parent := child.get('parent'):
-        for label, radio_child in parent['radio_children'].items():
-            if radio_child is child:
-                if selected_radio_values.setdefault(parent['id'], label) != label:
-                    initial_step = parent
+    render_markdown_with_ctags(data['pre_md'], idelem['pre_md'], None)
+    stepper = ui.stepper(value=route[-1]).props('vertical header-nav').classes('w-full max-w-5xl')
+
+    def save_selection(step_id, target):
+        selections[step_id] = target
+        if on_selection_change is not None:
+            on_selection_change(step_id, target)
+
+    def select_branch(step_id, target):
+        if step_id != route[-1]:
+            return
+        save_selection(step_id, target)
+        rebuild_steps()
+
+    def go_to(step_id):
+        nonlocal route, changing_step
+        if step_id not in displayed:
+            logger.warning(f"B74741 unknown step {step_id!r}")
+            return
+        route = displayed[: displayed.index(step_id) + 1]
+        changing_step = True
+        try:
+            rebuild_steps()
+            stepper.set_value(step_id)
+        finally:
+            changing_step = False
+        if on_route_change is not None:
+            on_route_change(list(route))
+        set_contents(step_id)
+        if on_step_change is not None:
+            on_step_change(step_id, True)
+
+    def go_back():
+        if len(route) > 1:
+            go_to(route[-2])
+        else:
+            if on_route_change is not None:
+                on_route_change([])
+            ui.navigate.to('/home')
+
+    def go_next():
+        step_id = route[-1]
+        if step_id in radios:
+            save_selection(step_id, radios[step_id].value)
+        index = displayed.index(step_id)
+        if index + 1 < len(displayed):
+            go_to(displayed[index + 1])
+
+    def on_heading_change(e):
+        if not changing_step and e.value != route[-1]:
+            go_to(e.value)
+
+    def render_step_contents(s):
+        step_id = s['id']
+        render_markdown_with_ctags(s['radio_before'], idelem[step_id], None)
+        if s['radio_choices']:
+            choices = {
+                s['ids'][label]: f'{label}\n{description}' if description else label
+                for label, description in s['radio_choices']
+            }
+            radio = ui.radio(choices, value=selected_step_flow(s, selections)).classes('w-full')
+            radios[step_id] = radio
+            radio.on_value_change(lambda e: select_branch(step_id, e.value))
+            radio.on(  # clicking the already-selected default records an explicit choice
+                'click',
+                lambda: select_branch(step_id, radio.value),
+                js_handler='(e) => { if (e.target.closest(".q-radio")) emit(); }',
+            )
+            radio.add_slot(
+                'label',
+                r'''
+                    <span>
+                        <strong>{{ props.label.split('\n')[0] }}</strong><template
+                            v-if="props.label.includes('\n')"
+                        >{{ props.label.slice(props.label.indexOf('\n') + 1) }}</template>
+                    </span>
+                ''',
+            )
+        render_markdown_with_ctags(s['radio_after'], idelem[step_id], None)
+        if help_data := s.get('help'):
+            with render_expansion(help_data['title']):
+                render_markdown_with_ctags(help_data['md'], idelem[step_id], None)
+
+    def rebuild_steps():
+        nonlocal displayed
+        _, projected = stepper_routes(flows_by_id, route, selections)
+        common = 0
+        while common < min(len(displayed), len(projected)):
+            if displayed[common] != projected[common]:
                 break
-        child = parent
-    # 'header-nav' makes steps clickable (works, but possibly fragile after stepper.remove())
-    s = ui.stepper(value=initial_step['id'])
-    with s.props('vertical header-nav').classes('w-full max-w-5xl') as stepper:
+            common += 1
+        for step_id in displayed[common:]:
+            stepper.remove(step_elements.pop(step_id))
+            radios.pop(step_id, None)
+            next_buttons.pop(step_id, None)
+            idelem[step_id] = {}
+        displayed = projected
+        with stepper:
+            for step_id in displayed[common:]:
+                s = id_map[step_id]
+                with ui.step(step_id, title=s['title']) as step:
+                    step_elements[step_id] = step
+                    render_step_contents(s)
+                    with ui.stepper_navigation():
+                        ui.button('Back', on_click=go_back).props('outline')
+                        next_buttons[step_id] = ui.button('Next', on_click=go_next)
+        for step_id, button in next_buttons.items():
+            button.set_visibility(step_id != displayed[-1])
 
-        def delete_steps_after(step_el) -> None:
-            children = list(stepper.default_slot.children)
-            try:
-                i = children.index(step_el)
-            except ValueError:
-                return
-            for ch in children[i + 1 :]:
-                stepper.remove(ch)
+    stepper.on_value_change(on_heading_change)
+    rebuild_steps()
 
-        def render_step_contents(s, step):
-            render_markdown_with_ctags(s['radio_before'], idelem[s['id']], None)
-            radio = None
-            if s['radio_choices']:
-                choices = {
-                    label: f'{label}\n{description}' if description else label
-                    for label, description in s['radio_choices']
-                }
-                initial = selected_radio_values.setdefault(s['id'], s['radio_choices'][0][0])
-
-                def select_branch(e, s=s, step=step):
-                    selected_radio_values[s['id']] = e.value
-                    delete_steps_after(step)
-                    build_steps_down(s['radio_children'][e.value])
-
-                radio = ui.radio(choices, value=initial, on_change=select_branch).classes('w-full')
-                radios[s['id']] = radio
-                if callback := radio_accessors.get(s['id']):
-                    # browser events save user choices; set_value() only restores the branch
-                    radio.on('update:model-value', lambda: callback(radio.value))
-                    radio.on(
-                        'click',
-                        lambda: callback(radio.value),
-                        js_handler='(e) => { if (e.target.closest(".q-radio")) emit(); }',
-                    )
-                radio.add_slot(
-                    'label',
-                    r'''
-                        <span>
-                            <strong>{{ props.label.split('\n')[0] }}</strong><template
-                                v-if="props.label.includes('\n')"
-                            >{{ props.label.slice(props.label.indexOf('\n') + 1) }}</template>
-                        </span>
-                    ''',
-                )
-            render_markdown_with_ctags(s['radio_after'], idelem[s['id']], None)
-            if help_data := s.get('help'):
-                with render_expansion(help_data['title']):
-                    render_markdown_with_ctags(help_data['md'], idelem[s['id']], None)
-            return radio
-
-        def build_steps_down(s):
-            while True:
-                nextc = None
-                with stepper:
-                    with ui.step(s['id'], title=s['title']) as step:
-                        radio = render_step_contents(s, step)
-                        with ui.stepper_navigation():
-                            if 'parent' in s:
-                                ui.button('Back', on_click=stepper.previous).props('outline')
-                            children = s.get('children', list())
-                            if radio is not None:
-                                nextc = s['radio_children'][radio.value]
-                                ui.button('Next', on_click=stepper.next)
-                            elif children:
-                                nextc = children[0]
-                                ui.button('Next', on_click=stepper.next)
-                    if nextc is None:
-                        break
-                    s = nextc
-
-        def on_step_change(e):
-            step_id = e.value
-            s = id_map.get(step_id)
-            if s:
-                set_contents(s['id'])
-                if on_path_change is not None:
-                    on_path_change(s['path'] or '')
-            else:
-                logger.warning(f"B74741 unknown step {step_id!r} (should probably never happen)")
-
-        stepper.on_value_change(on_step_change)
-        build_steps_down(path_map[''])
-        set_contents(initial_step['id'])
-    idelem['dialogs'] = data.get('dialogs', dict())
-    idelem['messages'] = data.get('messages', dict())
+    set_contents('pre_md')
+    if on_route_change is not None and route != initial_route:
+        on_route_change(list(route))
+    set_contents(route[-1])
+    if on_step_change is not None:
+        on_step_change(route[-1], False)
     return idelem

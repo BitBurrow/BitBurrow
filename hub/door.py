@@ -381,23 +381,23 @@ def refresh_upnp_result_ages():
 
 
 class UpnpSetup:
-    def __init__(self, client, base, aid, get_messages, is_adopt_tab_open, set_activity_status):
+    def __init__(self, client, base, aid, is_adopt_tab_open, set_activity_status):
         self.client = client
         self.base = base
         self.aid = aid
-        self.get_messages = get_messages
+        self.messages = dict()
         self.is_adopt_tab_open = is_adopt_tab_open
         self.set_activity_status = set_activity_status
         self.upnp_status_label = None
         self.upnp_pending = False
+        self.upnp_check_requested = False
         upnp_watchers[client.id] = (base.id, self.upnp_status_visible)
         client.on_delete(lambda: upnp_watchers.pop(client.id, None))
 
     def upnp_result_text(self, current_base: db.Base) -> str:
         result = current_base.upnp_igd_url
-        messages = self.get_messages()
         if result in ('', 'untried'):
-            return messages['untried']
+            return self.messages['untried']
         available = (
             result.startswith(('http://', 'https://')) and urllib.parse.urlsplit(result).hostname
         )
@@ -411,7 +411,7 @@ class UpnpSetup:
         if attempted.tzinfo is None:
             attempted = attempted.replace(tzinfo=TimeZone.utc)
         d = uif.human_duration(DateTime.now(TimeZone.utc) - attempted, positive_only=True)
-        return messages[status].format(duration="just now" if d == '–' else f"{d} ago")
+        return self.messages[status].format(duration="just now" if d == '–' else f"{d} ago")
 
     def on_upnp_status_refresh(self, changed_base_id):
         obj = self.upnp_status_label
@@ -422,10 +422,9 @@ class UpnpSetup:
                 self.upnp_pending = False
                 self.set_activity_status(obj, "The base router could not be found.", False)
                 return
-        messages = self.get_messages()
         if current_base.adopt_state() < 'adopt6e':
             self.upnp_pending = False
-            self.set_activity_status(obj, messages['not_connected'], False)
+            self.set_activity_status(obj, self.messages['not_connected'], False)
             return
         task = get_upnp_discovery_task(self.base.id)
         self.upnp_pending = task is not None and task.status in (
@@ -433,38 +432,22 @@ class UpnpSetup:
             db.BaseTaskStatus.ASSIGNED,
         )
         if self.upnp_pending:
-            message = messages['checking']
+            message = self.messages['checking']
         else:
             message = self.upnp_result_text(current_base)
         self.set_activity_status(obj, message, self.upnp_pending)
 
-    def door_way(self, value=None):
-        methods = {  # must match YAML; search: tag_door_method_list
-            'UPnP': db.DoorType.UPNP,
-            'Manual': db.DoorType.MANUAL,
-            'Replace': db.DoorType.DIRECT,
-            'Skip': db.DoorType.NONE,
-        }
-        with db.base_by_subd(self.base.subd, self.aid) as current_base:
-            if current_base is None:
-                return None
-            if value is not None:
-                if value not in methods:
-                    logger.error(f"B91554 missing method {value!r}; search: tag_door_method_list")
-                    return None  # leave the saved choice unchanged
-                current_base.door_way = methods[value]
-            return {method: label for label, method in methods.items()}.get(current_base.door_way)
-
     def check_upnp(self, again=False):
+        self.upnp_check_requested = True
         with db.base_by_subd(self.base.subd, self.aid) as current_base:
-            should_discover = current_base is not None and (
-                again or current_base.door_way == db.DoorType.UPNP
-            )
+            # header navigation can enter the default branch without saving a selection
+            should_discover = current_base is not None and (again or self.is_upnp_step_open())
         if should_discover:
             discover_upnp(current_base, again=again)
         self.on_upnp_status_refresh(self.base.id)
 
-    def set_upnp_status_label(self, obj):
+    def set_upnp_status_label(self, obj, data):
+        self.messages = data['messages']['door_upnp_status']
         self.upnp_status_label = obj
 
     def is_upnp_step_open(self):
@@ -479,7 +462,11 @@ class UpnpSetup:
         )
 
     def on_upnp_adoption_refresh(self, changed_base_id):
-        if changed_base_id == self.base.id and self.is_upnp_step_open():
+        if (
+            changed_base_id == self.base.id
+            and self.upnp_check_requested
+            and self.is_upnp_step_open()
+        ):
             self.check_upnp()
 
     def upnp_status_visible(self, *, pending=True):

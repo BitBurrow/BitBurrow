@@ -430,7 +430,7 @@ def setup(client: Client, subd: str):
             ui.notify("Base router name saved.", type='positive')
         name_field.value = name
 
-    def set_base_name(obj) -> None:
+    def set_base_name(obj, data) -> None:
         obj.set_value(base.name)
         obj.on('blur', save_name)
 
@@ -443,9 +443,9 @@ def setup(client: Client, subd: str):
     adopt5c_code_time_label = None
     adopt6e_label = None
     adopt6e_state = None
+    adopt6e_messages = dict()
     adopt5c_code_lock = asyncio.Lock()
     adopt5c_code_url = f'{conf.get('frontend.site_code')}/setup/{base.subd}/adopt5c_code'
-    restoring_step = True  # True→rebuilding, use 'view'; False→stepper is built, use 'issue'
 
     def set_activity_status(obj, message, active):
         frame = adopt6e_frames[adopt6e_frame]
@@ -493,16 +493,11 @@ def setup(client: Client, subd: str):
                     adopt5c_code_timer.active = True
                 api.adopt5c_code_time_left.emit(base.id)
 
-    def set_adopt5c_code(obj):
+    def set_adopt5c_code(obj, data):
         nonlocal adopt5c_code_obj
         adopt5c_code_obj = obj
-        # an external link can make the hub page send its own same-origin POST; on a restored step,
-        # read the existing code or status; entering the step issues the first code, and the
-        # existing "Regenerate" link can recover a missing one
-        action = 'view' if restoring_step else 'issue'
-        ui.timer(0, lambda: load_adopt5c_code(obj, action), once=True)
 
-    def set_adopt5c_code_time_label(obj):
+    def set_adopt5c_code_time_label(obj, data):
         nonlocal adopt5c_code_time_label
         adopt5c_code_time_label = obj
 
@@ -556,11 +551,12 @@ def setup(client: Client, subd: str):
                 return
         await load_adopt5c_code(obj, 'regenerate')
 
-    def set_adopt6e_label(obj):
-        nonlocal adopt6e_label
+    def set_adopt6e_label(obj, data):
+        nonlocal adopt6e_label, adopt6e_messages
+        # retain templates for event-driven refreshes as well as initial rendering
+        adopt6e_messages = data['messages']['adopt6e_status']
         adopt6e_label = obj
-        if not restoring_step:
-            on_adopt6e_status_refresh(base.id)
+        on_adopt6e_status_refresh(base.id)
 
     def on_adopt6e_status_refresh(changed_base_id):
         nonlocal adopt6e_state
@@ -570,9 +566,10 @@ def setup(client: Client, subd: str):
         with db.base_by_subd(subd, aid) as updated_base:
             state = updated_base.adopt_state() if updated_base else None
         adopt6e_state = state
-        messages = adopt_idelem['messages']['adopt6e_status']
         set_activity_status(
-            obj, messages.get(state, messages['missing']), state in ('adopt5a', 'adopt6c')
+            obj,
+            adopt6e_messages.get(state, adopt6e_messages['missing']),
+            state in ('adopt5a', 'adopt6c'),
         )
 
     def adoption_status_visible():
@@ -592,19 +589,26 @@ def setup(client: Client, subd: str):
         client,
         base,
         aid,
-        lambda: adopt_idelem['messages']['door_upnp_status'],
         lambda: tabs.value == 'adopt',
         set_activity_status,
     )
 
-    def on_adopt_path_change(path):
-        db.set_setup_ui_path(base.id, path)
-        if door_setup.is_upnp_step_open():
-            door_setup.check_upnp()
+    def on_adopt_step_change(step_id, execute_actions):
+        door_setup.upnp_check_requested = False
+        if step_id == 'adopt5c':
+            # page initialization only reads an existing startup code
+            action = 'issue' if execute_actions else 'view'
+            obj = adopt5c_code_obj
+            ui.timer(0, lambda: load_adopt5c_code(obj, action), once=True)
+        if step_id == 'door_upnp':
+            if execute_actions:
+                door_setup.check_upnp()
+            else:
+                door_setup.on_upnp_status_refresh(base.id)
 
     def on_tab_change(e):
         if e.value == 'adopt' and door_setup.is_upnp_step_open():
-            door_setup.check_upnp()
+            door_setup.on_upnp_status_refresh(base.id)
 
     adopt6e_watchers[client.id] = (base.id, adoption_status_visible)
     client.on_delete(lambda: adopt6e_watchers.pop(client.id, None))
@@ -659,14 +663,16 @@ def setup(client: Client, subd: str):
             adopt_idelem = uif.render_stepper(
                 'adopt',
                 idelem_lambdas,
-                initial_path=base.setup_ui_path,
-                on_path_change=on_adopt_path_change,
-                radio_accessors={'door_method': door_setup.door_way},
+                initial_route=base.setup_route,
+                selections=base.setup_step_selections,
+                on_route_change=lambda route: db.set_setup_route(base.id, route),
+                on_selection_change=lambda step_id, target: db.set_setup_step_selection(
+                    base.id, step_id, target
+                ),
+                on_step_change=on_adopt_step_change,
             )
-            restoring_step = False
-            on_adopt6e_status_refresh(base.id)
-            if door_setup.upnp_status_label is not None:
-                door_setup.check_upnp()
+            if adopt_idelem is None:
+                raise fastapi.HTTPException(503, "Set-up is currently unavailable.")
         with ui.tab_panel('status'):
             uif.render_stepper('enable')
             render_add_devices()
