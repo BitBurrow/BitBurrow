@@ -90,33 +90,33 @@ local function http_url_host(url)
     return host ~= '' and host or nil
 end
 
+local function xml_element(text, tag, offset)
+    local first = text:find('<' .. tag .. '[%s>]', offset)
+    local open_end = first and text:find('>', first, true)
+    if not open_end then return nil end
+    local close, last = text:find('</' .. tag .. '%s*>', open_end + 1)
+    if not close then return nil end
+    return text:sub(open_end + 1, close - 1), last + 1
+end
+
 local function upnp_control_url(xml, location)
-    local function element(text, tag, offset)
-        local first = text:find('<' .. tag .. '[%s>]', offset)
-        local open_end = first and text:find('>', first, true)
-        if not open_end then return nil end
-        local close, last = text:find('</' .. tag .. '%s*>', open_end + 1)
-        if not close then return nil end
-        return text:sub(open_end + 1, close - 1), last + 1
-    end
-    local url_base = element(xml, 'URLBase')
+    local url_base = xml_element(xml, 'URLBase')
     if url_base then url_base = trim(url_base) end
     if url_base and #url_base > 2048 then return nil end
     local base_url = xml_unescape(url_base) or location
     local service_names = {'WANIPConnection', 'WANPPPConnection'}
     for _, service_name in ipairs(service_names) do
+        local pattern = '^%s*(urn:schemas%-upnp%-org:service:' .. service_name .. ':%d+)%s*$'
         local offset = 1
         while true do
             local service
-            service, offset = element(xml, 'service', offset)
+            service, offset = xml_element(xml, 'service', offset)
             if not service then break end
-            local service_type = element(service, 'serviceType')
-            if service_type and service_type:find(
-                        'urn:schemas%-upnp%-org:service:' .. service_name .. ':%d+',
-                        1
-                    ) then
-                local control_url = element(service, 'controlURL')
-                return resolve_http_url(base_url, control_url)
+            local service_type = xml_element(service, 'serviceType')
+            service_type = service_type and service_type:match(pattern)
+            if service_type and #service_type <= 256 then
+                local control_url = xml_element(service, 'controlURL')
+                return resolve_http_url(base_url, control_url), service_type
             end
         end
     end
@@ -232,9 +232,7 @@ local max_upnp_capture_seconds = 45
 local max_upnp_capture_start_seconds = 15
 local max_upnp_capture_stop_seconds = 3
 local max_upnp_locations = 8
-local max_upnp_igds = 8
 local max_upnp_description_seconds = 18
-local max_upnp_result_bytes = 18000
 
 local function upnp_url_policy(url, gateway, source_ip, source_prefix)
     -- return allowed, gateway match, and host; allowed is nil for malformed URLs
@@ -299,63 +297,76 @@ local function filter_upnp_locations(candidates, gateway, source_ip, source_pref
     return locations, response_count, location_limit_warned
 end
 
-local function read_upnp_control_url(location, seconds_left, gateway, source_ip, source_prefix)
-    local request_timeout = math.min(4.5, seconds_left or 4.5)
-    if request_timeout <= 0 then return nil, false end
+local function fetch_upnp_xml(url, timeout, max_bytes, options)
     local xml_path = make_temp_path()
-    if not xml_path then return nil, false end
-    local connect_timeout = math.min(3, request_timeout)
+    if not xml_path then return nil end
     local curl_command = 'curl -q -fsS --globoff --noproxy "*" --connect-timeout '
-            .. tostring(connect_timeout) .. ' --max-time '
-            .. tostring(request_timeout) .. ' ' .. shell_quote(location)
-    local control_url = nil
-    local description_read = false
-    if download_file(curl_command, xml_path, 1048576, true) then
-        local xml = read_text_file(xml_path, false, true)
-        if xml then
-            description_read = true
-            control_url = upnp_control_url(xml, location)
-            if control_url then
-                local allowed, _, control_host = upnp_url_policy(
-                    control_url,
-                    gateway,
-                    source_ip,
-                    source_prefix
-                )
-                if not allowed then
-                    local message = "B24547 dropping UPnP control URL outside "
-                            .. "gateway/LAN subnet or with invalid authority; host="
-                            .. displayable(json.quotestring(control_host or '(invalid)'), 100)
-                    log_info(message)
-                    control_url = nil
-                end
-            end
-        end
+            .. tostring(math.min(3, timeout)) .. ' --max-time ' .. tostring(timeout)
+            .. (options or '') .. ' ' .. shell_quote(url)
+    local xml
+    if download_file(curl_command, xml_path, max_bytes, true) then
+        xml = read_text_file(xml_path, false, true)
     end
     remove_path(xml_path)
-    return control_url, description_read
+    -- devices may qualify the same element names with different namespace prefixes
+    return xml and (xml:gsub('(</?)[%w_.-]+:', '%1'))
 end
 
-local function read_upnp_igds(locations, gateway, source_ip, source_prefix)
-    local igds = {}
-    local seen_control_urls = {}
+local function read_upnp_igd(location, seconds_left, gateway, source_ip, source_prefix)
+    local xml = fetch_upnp_xml(location, math.min(4.5, seconds_left), 1048576)
+    if not xml then return nil, false end
+    local control_url, service_type = upnp_control_url(xml, location)
+    if not control_url then return nil, true end
+    local allowed, _, host = upnp_url_policy(control_url, gateway, source_ip, source_prefix)
+    if not allowed then
+        local message = "B24547 dropping UPnP control URL outside "
+                .. "gateway/LAN subnet or with invalid authority; host="
+                .. displayable(json.quotestring(host or '(invalid)'), 100)
+        log_info(message)
+        return nil, true
+    end
+    return {
+        desc_url = location,
+        igd_url = control_url,
+        service_type = service_type,
+        source_ip = source_ip,
+    }, true
+end
+
+local function external_ipv4(address)
+    return ipv4_bytes(address) and address ~= '0.0.0.0' and address or nil
+end
+
+local function read_upnp_public_ip(igd, miniupnpc_result)
+    if miniupnpc_result and miniupnpc_result.igd_url == igd.igd_url
+            and miniupnpc_result.public_ip then
+        return miniupnpc_result.public_ip
+    end
+    local body = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"'
+            .. ' s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+            .. '<u:GetExternalIPAddress xmlns:u="' .. igd.service_type .. '"></u:GetExternalIPAddress>'
+            .. '</s:Body></s:Envelope>'
+    local options = ' --interface ' .. shell_quote(igd.source_ip)
+            .. ' -H ' .. shell_quote('Content-Type: text/xml; charset="utf-8"')
+            .. ' -H ' .. shell_quote('SOAPAction: "' .. igd.service_type .. '#GetExternalIPAddress"')
+            .. ' --data-binary ' .. shell_quote(body)
+    local xml = fetch_upnp_xml(igd.igd_url, 4.5, 16384, options)
+    local response = xml and xml_element(xml, 'GetExternalIPAddressResponse')
+    local address = response and xml_element(response, 'NewExternalIPAddress')
+    return external_ipv4(address and trim(address)) or ''
+end
+
+local function select_upnp_igd(locations, gateway, source_ip, source_prefix, miniupnpc_result)
+    local selected
     local descriptions_read = 0
     local description_deadline = monotonic_time() + max_upnp_description_seconds
-    local igd_limit_warned = false
     for _, location in ipairs(locations) do
-        if #igds >= max_upnp_igds then
-            if not igd_limit_warned then
-                log_warning("B90866 UPnP IGD limit reached; ignoring additional descriptions")
-                igd_limit_warned = true
-            end
-            break
-        end
         local seconds_left = description_deadline - monotonic_time()
         if seconds_left <= 0 then
             log_warning("B39908 UPnP device-description time limit reached")
             break
         end
-        local control_url, description_read = read_upnp_control_url(
+        local igd, description_read = read_upnp_igd(
             location,
             seconds_left,
             gateway,
@@ -363,31 +374,20 @@ local function read_upnp_igds(locations, gateway, source_ip, source_prefix)
             source_prefix
         )
         if description_read then descriptions_read = descriptions_read + 1 end
-        if control_url and not seen_control_urls[control_url] then
-            seen_control_urls[control_url] = true
-            igds[#igds + 1] = {location = location, control_url = control_url,}
-            local _, matches_gateway = upnp_url_policy(location, gateway, source_ip, source_prefix)
-            if matches_gateway then break end  -- we found a gateway IGD
+        if igd then
+            log_info("UPnP IGD control URL: " .. igd.igd_url)
+            if http_url_host(igd.igd_url) == gateway then
+                selected = igd
+                break
+            end
+            selected = selected or igd  -- keep the first valid fallback
         end
     end
-    return igds, descriptions_read
-end
-
-local function upnp_result_json(gateway, method, response_count, igds)
-    local result = {gateway = gateway, method = method, response_count = response_count, igds = {}}
-    local result_bytes = #json.encode(result)
-    for _, igd in ipairs(igds) do
-        local entry = {location = igd.location, control_url = igd.control_url}
-        local entry_bytes = #json.encode(entry)
-        local separator_bytes = #result.igds > 0 and 1 or 0
-        if result_bytes + separator_bytes + entry_bytes > max_upnp_result_bytes then
-            log_warning("B75089 UPnP discovery result size limit reached; ignoring additional IGDs")
-            break
-        end
-        result.igds[#result.igds + 1] = entry
-        result_bytes = result_bytes + separator_bytes + entry_bytes
+    if selected then
+        log_info("Selected UPnP IGD control URL: " .. selected.igd_url)
+        selected.public_ip = read_upnp_public_ip(selected, miniupnpc_result)
     end
-    return json.encode(result)
+    return selected, descriptions_read
 end
 
 local function uint32_at(data, offset, little_endian)
@@ -727,7 +727,7 @@ local function upnp_probe_summary(probes, record_count)
 end
 
 local function discover_upnp_pcap(pcap_base64)
-    -- return success flag and JSON discovery results, or failure details
+    -- on success return the selected IGD or nil; on failure return the reason
     local encoded_path = nil
     local pcap_path = nil
     local replay_packet_paths = {}
@@ -1068,17 +1068,18 @@ local function discover_upnp_pcap(pcap_base64)
             source_ip,
             source_prefix
         )
-        local igds, descriptions_read = read_upnp_igds(
+        log_info("PCAP UPnP discovery responses: " .. tostring(upnp_response_count))
+        local igd, descriptions_read = select_upnp_igd(
             locations,
             gateway,
             source_ip,
             source_prefix
         )
-        if #igds == 0 and (locations_limited or descriptions_read < #locations) then
+        if not igd and (locations_limited or descriptions_read < #locations) then
             result = "B60567 could not check all UPnP device descriptions"
             break
         end
-        if #igds == 0 and (response_wait_seconds < probe_mx
+        if not igd and (response_wait_seconds < probe_mx
                 or capture_time_limit_reached(capture_status)
                 or (capture_packet_count(capture_status) or 0) >= max_upnp_capture_packets) then
             result = "B72643 UPnP capture ended before absence of an IGD could be confirmed"
@@ -1098,7 +1099,7 @@ local function discover_upnp_pcap(pcap_base64)
                 diagnostic_reason = "no SSDP LOCATION response was captured after "
                         .. tostring(#probe_packets) .. " timed M-SEARCH packets"
             end
-        elseif #igds == 0 then
+        elseif not igd then
             diagnostic_reason = "no WANIPConnection/WANPPPConnection service in SSDP responses"
         end
         if replay_timing_problem then
@@ -1107,7 +1108,7 @@ local function discover_upnp_pcap(pcap_base64)
                     or replay_timing_problem
         end
         success = true
-        result = upnp_result_json(gateway, 'pcap', upnp_response_count, igds)
+        result = igd
     until true
     if capture and not stop_capture(capture) then
         log_warning("B38790 cleanup could not stop tcpdump")
@@ -1119,9 +1120,7 @@ local function discover_upnp_pcap(pcap_base64)
     if capture_started and captured_packets == nil and capture_path then
         captured_packets = decode_upnp_capture(capture_path)
     end
-    -- keep normal discovery quiet; on a failure or an empty discovery, retain
-    -- the evidence that distinguishes bad task data, replay trouble, routing,
-    -- and a LAN that simply did not answer
+    -- include full capture diagnostics for failures, empty results, or timing problems
     if not success or diagnostic_reason then
         log_info('UPnP diagnostic triggered: ' .. displayable(diagnostic_reason or result, 700))
         if probe_packets then
@@ -1188,10 +1187,12 @@ local function parse_miniupnpc_output(output)
     end
     local locations = {}
     local control_url = nil
+    local public_ip = nil
     local no_valid_igd = false
     for line in (output .. '\n'):gmatch('(.-)\n') do
         local trimmed = trim(line)
         local lower_line = trimmed:lower()
+        local address = lower_line:match('^externalipaddress%s*[=:]%s*([%d.]+)$')
         if lower_line:find('no igd upnp device found on the network', 1, true)
                 or lower_line:find('no valid upnp internet gateway device found', 1, true) then
             no_valid_igd = true
@@ -1212,8 +1213,10 @@ local function parse_miniupnpc_output(output)
                     return nil, "B67840 invalid miniupnpc output: multiple valid IGDs"
                 end
                 control_url = value
+                address = label:match('%(([%d.]+)%)$')
             end
         end
+        public_ip = external_ipv4(address) or public_ip
     end
     if control_url and no_valid_igd then
         return nil, "B61412 invalid miniupnpc output: contradictory IGD result"
@@ -1225,7 +1228,12 @@ local function parse_miniupnpc_output(output)
         return nil,
                 "B73862 invalid miniupnpc output: valid IGD has no description URL"
     end
-    return {locations = locations, control_url = control_url, no_valid_igd = no_valid_igd,}
+    return {
+        locations = locations,
+        igd_url = control_url,
+        public_ip = public_ip,
+        no_valid_igd = no_valid_igd,
+    }
 end
 
 local function discover_upnp_miniupnpc()
@@ -1241,9 +1249,8 @@ local function discover_upnp_miniupnpc()
     local source_ip = route_info.source_ip
     local source_prefix = route_info.source_prefix
     -- upnpc may fetch advertised descriptions while selecting an IGD, before
-    -- Lua can filter those URLs; bind it to the selected LAN address, ignore
-    -- its selected control URL, then independently filter and read the printed
-    -- description URLs through the bounded common path below; note that
+    -- Lua can filter those URLs; bind it to the selected LAN address and choose
+    -- the IGD independently from the filtered description URLs below; note that
     -- some platforms that have 'upnpc' do not have 'upnp-listdevices'
     local command = 'LC_ALL=C upnpc -m ' .. shell_quote(source_ip) .. ' -P'
     local output, problem, exit_code, timed_out = run_command_for(command, 45, true, true)
@@ -1263,27 +1270,27 @@ local function discover_upnp_miniupnpc()
         source_ip,
         source_prefix
     )
-    local igds, descriptions_read = read_upnp_igds(
+    log_info("MiniUPnPc discovery responses: " .. tostring(response_count))
+    local igd, descriptions_read = select_upnp_igd(
         locations,
         gateway,
         source_ip,
-        source_prefix
+        source_prefix,
+        parsed
     )
-    if #igds == 0 and (locations_limited or descriptions_read < #locations) then
+    if not igd and (locations_limited or descriptions_read < #locations) then
         return nil, "B10450 could not check all UPnP device descriptions"
     end
-    local result = upnp_result_json(gateway, 'miniupnpc', response_count, igds)
-    return true, result, #igds > 0
+    return true, igd
 end
 
 local function discover_upnp(pcap_base64)
-    local ok, output, found_igd = discover_upnp_miniupnpc()
-    if ok and found_igd then return ok, output end
-    local pcap_ok, pcap_output = discover_upnp_pcap(pcap_base64)
-    if not ok and not pcap_ok then
-        return false, "miniupnpc: " .. tostring(output) .. "; PCAP: " .. tostring(pcap_output)
-    end
-    return pcap_ok, pcap_output
+    local mini_ok, mini_result = discover_upnp_miniupnpc()
+    if mini_ok and mini_result then return true, json.encode(mini_result) end
+    local ok, result = discover_upnp_pcap(pcap_base64)
+    if ok then return true, json.encode(result or json.null) end
+    if mini_ok then return false, result end
+    return false, "miniupnpc: " .. mini_result .. "; PCAP: " .. result
 end
 
 return discover_upnp

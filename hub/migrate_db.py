@@ -24,7 +24,7 @@ import hub.util as util
 #    * atomically replace the old file
 # Docs: https://sqlite.org/pragma.html#pragma_user_version
 
-db_schema_version = 59
+db_schema_version = 60
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, console)
@@ -326,11 +326,16 @@ def migrate_versions(db_path: str, version: int, target: int, engine) -> None:
             conn.execute('UPDATE base SET door_way=?;', ('NONE',))
         version = 58
     if version < 59 <= target:  # version 58 → 59: reset setup navigation and selections
-        # drops Base.setup_ui_path
-        # drops Base.door_way
-        # adds  Base.setup_route
-        # adds  Base.setup_step_selections
+        # drop Base.setup_ui_path
+        # drop Base.door_way
+        # add  Base.setup_route
+        # add  Base.setup_step_selections
         version = 59
+    if version < 60 <= target:  # version 59 → 60: reset UPnP discovery in Base.upnp
+        # drop Base.upnp_igd_url
+        # drop Base.upnp_igd_date
+        # add Base.upnp
+        version = 60
     # if version < ... <= target:
     #     ...
     #     version = ...

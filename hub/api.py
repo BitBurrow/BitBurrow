@@ -547,7 +547,7 @@ async def task_result(
             if len(output) > 20000:
                 raise Berror("B32614 task output too large")
             processor_class = task_result_processors.get(task_method)
-            processor = processor_class(output, ok, subd, ip) if processor_class else None
+            processor = processor_class(output, ok) if processor_class else None
             if processor:
                 ok = processor.ok
                 output = processor.output

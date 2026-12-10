@@ -21,11 +21,13 @@ def database(tmp_path, monkeypatch):
     engine = create_engine(f'sqlite:///{path}')
     monkeypatch.setattr(db, 'engine', engine)
     SQLModel.metadata.create_all(engine)
+    # Keep the installed release supported while testing an update to the next epoch.
+    min_epoch = db.oldest_compatible_base_epoch
     with Session(engine) as session:
         for cver, epoch, level in (
-            (installed_xver[:7], 31, db.TestLevel.CAN_UPDATE),
-            (first_xver[:7], 32, db.TestLevel.CAN_PING),
-            (second_xver[:7], 32, db.TestLevel.UNTESTED),
+            (installed_xver[:7], min_epoch, db.TestLevel.CAN_UPDATE),
+            (first_xver[:7], min_epoch + 1, db.TestLevel.CAN_PING),
+            (second_xver[:7], min_epoch + 1, db.TestLevel.UNTESTED),
         ):
             blob = db.Blob(path='base/tree.json', version=cver, content=b'{}')
             session.add(blob)

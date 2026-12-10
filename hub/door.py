@@ -9,6 +9,7 @@ import miniupnpc
 from nicegui import ui, Event
 import os
 import pwd
+import re
 import sqlalchemy
 from sqlmodel import Session, select, update
 import tempfile
@@ -24,6 +25,7 @@ logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, 
 base_upnp_changed = Event[int]()
 upnp_discovery_timeouts: dict[int, tuple[DateTime, asyncio.TimerHandle]] = dict()
 upnp_watchers = dict()
+upnp_fields = ('igd_url', 'desc_url', 'service_type', 'source_ip', 'public_ip')
 
 
 async def wait_for_capture_ready(
@@ -151,14 +153,23 @@ def get_upnp_discovery_task(base_id: int) -> db.BaseTask | None:
         return session.exec(statement).first()
 
 
-def set_upnp_igd_result(base_id: int, upnp_igd_url: str) -> None:
-    """Store a completed UPnP discovery result and its completion time."""
+def upnp_discovery_record(
+    status: str, igd: dict[str, str] | None = None, *, updated: DateTime | None = None
+) -> dict[str, str]:
+    """Replace all fields together so a failed recheck clears the previous IGD."""
+    return {
+        'updated': (updated or DateTime.now(TimeZone.utc)).isoformat(),
+        'status': status,
+        **(igd or dict.fromkeys(upnp_fields, '')),
+    }
+
+
+def record_upnp_discovery_failure(base_id: int) -> None:
     with Session(db.engine) as session:
         base = session.get(db.Base, base_id)
         if base is None:
             raise Berror(f"B60562 base {base_id} not found")
-        base.upnp_igd_url = upnp_igd_url
-        base.upnp_igd_date = DateTime.now(TimeZone.utc)
+        base.upnp = upnp_discovery_record('failed')
         session.add(base)
         session.commit()
 
@@ -193,7 +204,7 @@ def timeout_upnp_discovery(task_id: int, base_id: int) -> bool:
         session.exec(
             update(db.Base)
             .where(db.Base.id == base_id, ~newer_query.exists())
-            .values(upnp_igd_url='failed', upnp_igd_date=now)
+            .values(upnp=upnp_discovery_record('failed', updated=now))
         )
         session.commit()
         return True
@@ -244,7 +255,7 @@ def discover_upnp(base: db.Base, *, again: bool = False) -> None:
         return
     task = get_upnp_discovery_task(base.id)
     if task is None or task.status not in (db.BaseTaskStatus.QUEUED, db.BaseTaskStatus.ASSIGNED):
-        if not again and base.upnp_igd_url not in ('', 'untried'):
+        if not again and base.upnp.get('status', 'untried') != 'untried':
             return
         try:
             pcap = db.get_blob('upnp_discovery_pcap')
@@ -262,7 +273,7 @@ def discover_upnp(base: db.Base, *, again: bool = False) -> None:
                 return
         except Berror as e:
             logger.warning(str(e))
-            set_upnp_igd_result(base.id, 'failed')
+            record_upnp_discovery_failure(base.id)
             base_upnp_changed.emit(base.id)
             return
     scheduled = upnp_discovery_timeouts.get(task.id)
@@ -271,92 +282,60 @@ def discover_upnp(base: db.Base, *, again: bool = False) -> None:
     base_upnp_changed.emit(base.id)
 
 
-def parse_upnp_discovery_result(output: str) -> tuple[str, list[dict[str, str]], int]:
-    """Return the selected control URL, valid IGDs, and discovery response count."""
-
-    def canonical_ip(value: str) -> str:
-        # '192%2e168%2E1%2e42%eth0.2' → '192.168.1.42'
-        # '2001:0DB8:0000:0000:0000:FF00:0018:1234' → '2001:db8::ff00:18:1234'
-        value = urllib.parse.unquote(value).split('%', 1)[0]
-        return str(ipaddress.ip_address(value))
-
-    result = json.loads(output)
-    if not isinstance(result, dict) or not isinstance(result.get('igds'), list):
-        raise Berror(f"B04436 invalid result {result}")
-    response_count = result.get('response_count', len(result['igds']))
-    if type(response_count) is not int or not 0 <= response_count <= 10_000:
-        raise Berror(f"B80519 invalid response count {response_count}")
-    if gateway := result.get('gateway'):
-        gateway = canonical_ip(gateway)
-    igds: list[dict[str, str]] = list()
-    seen_control_urls: set[str] = set()
-    for item in result['igds'][:32]:
-        if not isinstance(item, dict):
-            continue
-        location = item.get('location')
-        control_url = item.get('control_url')
-        if not isinstance(location, str) or not isinstance(control_url, str):
-            continue
-        if len(location) > 2048 or len(control_url) > 2048:
-            continue
-        location_parts = urllib.parse.urlsplit(location)
-        control_parts = urllib.parse.urlsplit(control_url)
+def parse_upnp_discovery_result(output: str) -> dict[str, str] | None:
+    """A completed search reports one IGD, or JSON null for confirmed absence."""
+    igd = json.loads(output)
+    if igd is None:
+        return None
+    if (
+        not isinstance(igd, dict)
+        or igd.keys() != set(upnp_fields)
+        or not all(isinstance(value, str) for value in igd.values())
+    ):
+        raise ValueError("expected an IGD with five string fields")
+    for field in ('igd_url', 'desc_url'):
+        url = igd[field]
+        parts = urllib.parse.urlsplit(url)
         if (
-            location_parts.scheme not in ('http', 'https')
-            or control_parts.scheme not in ('http', 'https')
-            or not location_parts.hostname
-            or not control_parts.hostname
-            or control_parts.username is not None
-            or control_parts.password is not None
-            or any(ord(c) < 32 for c in location + control_url)
+            len(url) > 2048
+            or re.search(r'[\s\x00-\x1f\x7f]', url)
+            or parts.scheme not in ('http', 'https')
+            or not parts.hostname
+            or parts.username is not None
+            or parts.port == 0
         ):
+            raise ValueError(f"invalid {field}")
+        ipaddress.ip_address(parts.hostname)
+    if not re.fullmatch(
+        r'urn:schemas-upnp-org:service:WAN(?:IP|PPP)Connection:[0-9]+', igd['service_type']
+    ):
+        raise ValueError("invalid UPnP service type")
+    for field in ('source_ip', 'public_ip'):
+        if field == 'public_ip' and igd[field] == '':
             continue
-        try:
-            controller_ip = canonical_ip(control_parts.hostname)
-        except ValueError:
-            continue
-        if control_url in seen_control_urls:
-            continue
-        seen_control_urls.add(control_url)
-        igds.append(
-            {
-                'location': location,
-                'control_url': control_url,
-                'controller_ip': controller_ip,
-            }
-        )
-    if not igds:
-        return 'unavailable', igds, response_count
-    selected = next(
-        (igd for igd in igds if gateway and igd['controller_ip'] == gateway),
-        igds[0],
-    )
-    return selected['control_url'], igds, response_count
+        if ipaddress.ip_address(igd[field]).is_unspecified:
+            raise ValueError(f"unspecified {field}")
+    return igd
 
 
 class UpnpDiscoveryTaskResult:
-    def __init__(self, output: str, ok: bool, subd: str, ip: str) -> None:
+    def __init__(self, output: str, ok: bool) -> None:
         self.output = output
         self.ok = ok
-        self.upnp_igd_url = 'failed'
+        self.selected: dict[str, str] | None = None
         if not ok:
             return
         try:
-            self.upnp_igd_url, upnp_igds, responses = parse_upnp_discovery_result(output)
-        except (ValueError, TypeError, json.JSONDecodeError) as e:
+            self.selected = parse_upnp_discovery_result(output)
+        except (ValueError, RecursionError) as e:
             self.ok = False
             self.output = f"B60565 invalid UPnP discovery result: {e}"
-            return
-        e = f"B98223 got {responses} UPnP discovery response{'s' if responses != 1 else ''}"
-        logger.info(util.front_berror_code(e, subd, ip))
-        for igd in upnp_igds:
-            selected = ' (selected)' if igd['control_url'] == self.upnp_igd_url else ''
-            e = f"B60566 UPnP IGD control URL: {igd['control_url']}{selected}"
-            logger.info(util.front_berror_code(e, subd, ip))
 
     def finish(self, base) -> None:
-        base.upnp_igd_url = self.upnp_igd_url
-        base.upnp_igd_date = DateTime.now(TimeZone.utc)
+        status = 'failed'
+        if self.ok:
+            status = 'succeeded' if self.selected else 'unavailable'
+        base.upnp = upnp_discovery_record(status, self.selected)
 
 
 def on_upnp_discovery_finished(task_id: int, base_id: int) -> None:
@@ -395,21 +374,12 @@ class UpnpSetup:
         client.on_delete(lambda: upnp_watchers.pop(client.id, None))
 
     def upnp_result_text(self, current_base: db.Base) -> str:
-        result = current_base.upnp_igd_url
-        if result in ('', 'untried'):
+        status = current_base.upnp.get('status', 'untried')
+        if status == 'untried':
             return self.messages['untried']
-        available = (
-            result.startswith(('http://', 'https://')) and urllib.parse.urlsplit(result).hostname
-        )
-        if available:
+        if status == 'succeeded':
             status = 'available'
-        elif result == 'unavailable':  # no UPnP
-            status = 'unavailable'
-        else:
-            status = 'failed'  # UPnP availability unknown
-        attempted = current_base.upnp_igd_date
-        if attempted.tzinfo is None:
-            attempted = attempted.replace(tzinfo=TimeZone.utc)
+        attempted = DateTime.fromisoformat(current_base.upnp['updated'])
         d = uif.human_duration(DateTime.now(TimeZone.utc) - attempted, positive_only=True)
         return self.messages[status].format(duration="just now" if d == '–' else f"{d} ago")
 

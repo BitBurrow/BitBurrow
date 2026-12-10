@@ -421,7 +421,7 @@ class Platform(enum.StrEnum):
 
 any_platform = (Platform.INIT, Platform.SYSTEMD, Platform.WINDOWS, Platform.MACOS)
 default_xver = '0000000-aaaa'
-oldest_compatible_base_epoch = 31  # first base epoch requesting '/<cver>/base/tree.json'
+oldest_compatible_base_epoch = 32  # post-migration
 update_timeout = TimeDelta(minutes=20)
 
 
@@ -449,10 +449,8 @@ class Base(SQLModel, table=True):
     setup_step_selections: dict[str, str] = Field(
         sa_column=Column(JSON, nullable=False, server_default='{}'), default_factory=dict
     )
-    upnp_igd_url: str = 'untried'  # UPnP control URL or r'^(untried|unavailable|failed)$'
-    upnp_igd_date: DateTime = Field(  # date of last UPnP discovery attempt
-        sa_column=Column(sqlalchemy.DateTime(timezone=True)),
-        default=DateTime(1970, 1, 1, tzinfo=TimeZone.utc),  # Unix epoch
+    upnp: dict[str, str] = Field(  # last discovery result (an empty dict means untried)
+        sa_column=Column(JSON, nullable=False, server_default='{}'), default_factory=dict
     )
     comment: str = ""
 
