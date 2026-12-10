@@ -1343,7 +1343,7 @@ def check_base_test_levels() -> None:
                 if n == 0:
                     logger.warning(
                         f"B15159 {error_msg} because there are no canary testers; add via: "
-                        + '''bbadmin sqlite3 .config/bitburrow/data.sqlite'''
+                        + '''bbctl LXC_NAME admin sqlite3 .config/bitburrow/data.sqlite'''
                         + ''' "UPDATE base SET min_test_level = 'UNTESTED' '''
                         + '''WHERE subd IS 'y99g';"'''
                     )
