@@ -1997,8 +1997,9 @@ end
 local function send_task_result(task_id, task_method, ok, output)
     -- return true iff task_result was accepted by server
     output = tostring(output or '')
-    if #output > 18000 then
-        output = output:sub(1, 18000) .. '\n...truncated...'
+    local max_output_len = 2 * 1048576 + 20000  -- 1 MiB descr XML, JSON escaped + other fields
+    if #output > max_output_len then
+        output = output:sub(1, max_output_len) .. '\n...truncated...'
     end
     if task_method == 'rce' then
         -- binary output or a truncated UTF-8 character must not invalidate JSON

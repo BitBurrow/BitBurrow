@@ -308,12 +308,12 @@ local function fetch_upnp_xml(url, timeout, max_bytes, options)
         xml = read_text_file(xml_path, false, true)
     end
     remove_path(xml_path)
-    -- devices may qualify the same element names with different namespace prefixes
-    return xml and (xml:gsub('(</?)[%w_.-]+:', '%1'))
+    -- normalize prefixes only for parsing; retain the original response for the hub
+    return xml and (xml:gsub('(</?)[%w_.-]+:', '%1')), xml
 end
 
 local function read_upnp_igd(location, seconds_left, gateway, source_ip, source_prefix)
-    local xml = fetch_upnp_xml(location, math.min(4.5, seconds_left), 1048576)
+    local xml, descr_xml = fetch_upnp_xml(location, math.min(4.5, seconds_left), 1048576)
     if not xml then return nil, false end
     local control_url, service_type = upnp_control_url(xml, location)
     if not control_url then return nil, true end
@@ -327,6 +327,7 @@ local function read_upnp_igd(location, seconds_left, gateway, source_ip, source_
     end
     return {
         desc_url = location,
+        descr_xml = descr_xml,
         igd_url = control_url,
         service_type = service_type,
         source_ip = source_ip,
@@ -385,9 +386,14 @@ local function select_upnp_igd(locations, gateway, source_ip, source_prefix, min
     end
     if selected then
         log_info("Selected UPnP IGD control URL: " .. selected.igd_url)
-        selected.public_ip = read_upnp_public_ip(selected, miniupnpc_result)
+        return {
+            desc_url = selected.desc_url,
+            descr_xml = selected.descr_xml,
+            source_ip = selected.source_ip,
+            public_ip = read_upnp_public_ip(selected, miniupnpc_result),
+        }, descriptions_read
     end
-    return selected, descriptions_read
+    return nil, descriptions_read
 end
 
 local function uint32_at(data, offset, little_endian)

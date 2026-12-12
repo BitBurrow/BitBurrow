@@ -544,8 +544,9 @@ async def task_result(
                 raise Berror("B43120 task_id mismatch")
             if params.get('task_method') != task_method:
                 raise Berror("B68410 task_method mismatch")
-            if len(output) > 20000:
-                raise Berror("B32614 task output too large")
+            max_output_len = 2 * 1_048_576 + 20_000  # 1 MiB descr XML, JSON escaped + other fields
+            if len(output) > max_output_len:
+                raise Berror(f"B32614 {task_method} too large: {len(output)} > {max_output_len}")
             processor_class = task_result_processors.get(task_method)
             processor = processor_class(output, ok) if processor_class else None
             if processor:

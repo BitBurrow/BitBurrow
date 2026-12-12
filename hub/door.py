@@ -25,7 +25,7 @@ logger.setLevel(logging.DEBUG)  # will be throttled by handler log level (file, 
 base_upnp_changed = Event[int]()
 upnp_discovery_timeouts: dict[int, tuple[DateTime, asyncio.TimerHandle]] = dict()
 upnp_watchers = dict()
-upnp_fields = ('igd_url', 'desc_url', 'service_type', 'source_ip', 'public_ip')
+upnp_fields = ('desc_url', 'descr_xml', 'source_ip', 'public_ip')
 
 
 async def wait_for_capture_ready(
@@ -292,24 +292,21 @@ def parse_upnp_discovery_result(output: str) -> dict[str, str] | None:
         or igd.keys() != set(upnp_fields)
         or not all(isinstance(value, str) for value in igd.values())
     ):
-        raise ValueError("expected an IGD with five string fields")
-    for field in ('igd_url', 'desc_url'):
-        url = igd[field]
-        parts = urllib.parse.urlsplit(url)
-        if (
-            len(url) > 2048
-            or re.search(r'[\s\x00-\x1f\x7f]', url)
-            or parts.scheme not in ('http', 'https')
-            or not parts.hostname
-            or parts.username is not None
-            or parts.port == 0
-        ):
-            raise ValueError(f"invalid {field}")
-        ipaddress.ip_address(parts.hostname)
-    if not re.fullmatch(
-        r'urn:schemas-upnp-org:service:WAN(?:IP|PPP)Connection:[0-9]+', igd['service_type']
+        raise ValueError("expected an IGD with four string fields")
+    if not igd['descr_xml'].strip() or len(igd['descr_xml'].encode('utf-8')) > 1_048_576:
+        raise ValueError("invalid device-description XML size")
+    url = igd['desc_url']
+    parts = urllib.parse.urlsplit(url)
+    if (
+        len(url) > 2048
+        or re.search(r'[\s\x00-\x1f\x7f]', url)
+        or parts.scheme not in ('http', 'https')
+        or not parts.hostname
+        or parts.username is not None
+        or parts.port == 0
     ):
-        raise ValueError("invalid UPnP service type")
+        raise ValueError("invalid desc_url")
+    ipaddress.ip_address(parts.hostname)
     for field in ('source_ip', 'public_ip'):
         if field == 'public_ip' and igd[field] == '':
             continue
