@@ -9,11 +9,9 @@ import miniupnpc
 from nicegui import ui, Event
 import os
 import pwd
-import re
 import sqlalchemy
-from sqlmodel import Session, select, update
+from sqlmodel import Session, select
 import tempfile
-import urllib.parse
 import hub.db as db
 import hub.net as net
 import hub.uif as uif
@@ -196,16 +194,7 @@ def timeout_upnp_discovery(task_id: int, base_id: int) -> bool:
         if result.rowcount != 1:
             session.rollback()
             return False
-        newer_query = select(db.BaseTask.id).where(  # two discovery tasks can coexist
-            db.BaseTask.base_id == base_id,
-            db.BaseTask.method == 'discover_upnp',
-            db.BaseTask.id > task_id,
-        )
-        session.exec(
-            update(db.Base)
-            .where(db.Base.id == base_id, ~newer_query.exists())
-            .values(upnp=upnp_discovery_record('failed', updated=now))
-        )
+        db.store_latest_upnp_result(session, task, upnp_discovery_record('failed', updated=now))
         session.commit()
         return True
 
@@ -293,46 +282,24 @@ def parse_upnp_discovery_result(output: str) -> dict[str, str] | None:
         or not all(isinstance(value, str) for value in igd.values())
     ):
         raise ValueError("expected an IGD with four string fields")
-    if not igd['descr_xml'].strip() or len(igd['descr_xml'].encode('utf-8')) > 1_048_576:
-        raise ValueError("invalid device-description XML size")
-    url = igd['desc_url']
-    parts = urllib.parse.urlsplit(url)
-    if (
-        len(url) > 2048
-        or re.search(r'[\s\x00-\x1f\x7f]', url)
-        or parts.scheme not in ('http', 'https')
-        or not parts.hostname
-        or parts.username is not None
-        or parts.port == 0
-    ):
-        raise ValueError("invalid desc_url")
-    ipaddress.ip_address(parts.hostname)
-    for field in ('source_ip', 'public_ip'):
-        if field == 'public_ip' and igd[field] == '':
-            continue
-        if ipaddress.ip_address(igd[field]).is_unspecified:
-            raise ValueError(f"unspecified {field}")
+    if ipaddress.ip_address(igd['source_ip']).is_unspecified:
+        raise ValueError("unspecified source_ip")
+    if igd['public_ip'] and ipaddress.ip_address(igd['public_ip']).is_unspecified:
+        raise ValueError("unspecified public_ip")
     return igd
 
 
-class UpnpDiscoveryTaskResult:
-    def __init__(self, output: str, ok: bool) -> None:
-        self.output = output
-        self.ok = ok
-        self.selected: dict[str, str] | None = None
-        if not ok:
-            return
+def process_upnp_discovery_result(output: str, ok: bool) -> tuple[dict[str, str], str]:
+    """Return the Base.upnp record and the output to use in the task log."""
+    if ok:
         try:
-            self.selected = parse_upnp_discovery_result(output)
+            igd = parse_upnp_discovery_result(output)
         except (ValueError, RecursionError) as e:
-            self.ok = False
-            self.output = f"B60565 invalid UPnP discovery result: {e}"
-
-    def finish(self, base) -> None:
-        status = 'failed'
-        if self.ok:
-            status = 'succeeded' if self.selected else 'unavailable'
-        base.upnp = upnp_discovery_record(status, self.selected)
+            output = f"B60565 invalid UPnP discovery result: {e}"
+        else:
+            status = 'unavailable' if igd is None else 'succeeded'
+            return upnp_discovery_record(status, igd), output
+    return upnp_discovery_record('failed'), output
 
 
 def on_upnp_discovery_finished(task_id: int, base_id: int) -> None:

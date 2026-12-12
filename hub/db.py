@@ -917,13 +917,21 @@ def get_base_task_status(task_id: int, base_id: int) -> BaseTaskStatus | None:
         return task.status
 
 
+def store_latest_upnp_result(session: Session, task: BaseTask, record: dict[str, str]) -> None:
+    """A late result or timeout may only update the base if its discovery is still the latest."""
+    newer = select(BaseTask.id).where(
+        BaseTask.base_id == task.base_id, BaseTask.method == 'discover_upnp', BaseTask.id > task.id
+    )
+    session.exec(update(Base).where(Base.id == task.base_id, ~newer.exists()).values(upnp=record))
+
+
 def finish_task(
     session: Session,
     task: BaseTask,
     status: BaseTaskStatus,
     prior_statuses: tuple[BaseTaskStatus, ...],
 ) -> bool:
-    """Apply one validated task completion using the caller's session."""
+    """Apply one validated task completion in the caller's transaction."""
     now = DateTime.now(TimeZone.utc)
     if task.method == 'update' and task.assigned_at is not None:
         if task.update_deadline is None:
@@ -931,11 +939,9 @@ def finish_task(
             return False
         if task.update_deadline.replace(tzinfo=TimeZone.utc) <= now:
             expire_updates(session, now, base_id=task.base_id)
-            session.commit()
             return False
         if status == BaseTaskStatus.FAILED and task.status in prior_statuses:
             fail_update(session, task, now)
-            session.commit()
             return True
     if task.status == status:
         logger.info(f"B30309 accepting already-recorded result for task {task.id}")
@@ -953,9 +959,7 @@ def finish_task(
     )
     result = session.exec(statement)
     if result.rowcount != 1:
-        session.rollback()
         raise Berror(f"B92551 task {task.id} was not assigned")
-    session.commit()
     return True
 
 
@@ -973,6 +977,7 @@ def mark_task_status(
         if task is None or (base_id is not None and task.base_id != base_id):
             raise Berror(f"B92552 task {task_id} was not assigned")
         finish_task(session, task, status, (BaseTaskStatus.ASSIGNED,))
+        session.commit()
 
 
 def finish_task_result(
@@ -981,12 +986,13 @@ def finish_task_result(
     *,
     base_id: int,
     method: str,
+    upnp_record: dict[str, str] | None = None,
 ) -> bool:
-    """Validate and finish a reported task result; return true iff newly finished."""
+    """Commit the task and any discovery record together. Return true iff newly finished."""
     if status not in (BaseTaskStatus.DONE, BaseTaskStatus.FAILED):
         raise Berror(f"B14767 invalid task status {status}")
     with Session(engine) as session:
-        if method == 'update':
+        if method in ('update', 'discover_upnp'):
             session.connection().exec_driver_sql('BEGIN IMMEDIATE')
         task = session.get(BaseTask, task_id)
         if task is None or task.base_id != base_id or task.method != method:
@@ -997,7 +1003,11 @@ def finish_task_result(
             prior_statuses += (BaseTaskStatus.QUEUED, BaseTaskStatus.FAILED)
         elif method == 'discover_upnp' and status == BaseTaskStatus.DONE:
             prior_statuses += (BaseTaskStatus.FAILED,)
-        return finish_task(session, task, status, prior_statuses)
+        newly_finished = finish_task(session, task, status, prior_statuses)
+        if newly_finished and method == 'discover_upnp' and upnp_record is not None:
+            store_latest_upnp_result(session, task, upnp_record)
+        session.commit()
+        return newly_finished
 
 
 ###

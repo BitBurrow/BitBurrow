@@ -1,6 +1,7 @@
 import json
 import pytest
 from fastapi import Request
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine
 
 import hub.api as api
@@ -37,6 +38,28 @@ def database(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def assign_discovery() -> int:
+    task_id = db.enqueue_task(2, 'discover_upnp')
+    assert db.next_task(2).id == task_id
+    return task_id
+
+
+@pytest.fixture
+def report_upnp(database, monkeypatch):
+    async def report(task_id: int, output: str, ok: bool = True) -> None:
+        params = {'subd': 'test', 'task_id': str(task_id), 'task_method': 'discover_upnp'}
+
+        async def verify_request(**kwargs):
+            return {'params': params}
+
+        monkeypatch.setattr(api, 'verify_signed_request', verify_request)
+        request = Request({'type': 'http', 'client': ('192.0.2.2', 1234)})
+        result = await api.task_result(request, **params, ok=ok, output=output)
+        assert result.status == 'ok'
+
+    return report
+
+
 def test_parse_upnp_discovery_result(igd) -> None:
     assert door.parse_upnp_discovery_result(json.dumps(igd)) == igd
     # Discovery can succeed without a reported public IP.
@@ -47,69 +70,76 @@ def test_parse_upnp_discovery_result(igd) -> None:
         door.parse_upnp_discovery_result(json.dumps({'gateway': '192.168.1.1', 'igds': []}))
 
 
-@pytest.mark.parametrize('problem', ['empty', 'oversized', 'multibyte', 'missing', 'extra'])
-def test_parse_upnp_discovery_rejects_invalid_description(igd, problem):
-    if problem == 'empty':
-        igd['descr_xml'] = ' \r\n'
-    elif problem == 'oversized':
-        igd['descr_xml'] = 'x' * (1_048_576 + 1)
-    elif problem == 'multibyte':
-        igd['descr_xml'] = 'é' * (1_048_576 // 2 + 1)
-    elif problem == 'missing':
+@pytest.mark.parametrize('problem', ['missing', 'extra', 'non_string'])
+def test_upnp_rejects_invalid_result_fields(igd, problem):
+    if problem == 'missing':
         del igd['descr_xml']
+    elif problem == 'extra':
+        igd['status'] = 'unavailable'
     else:
-        igd['service_type'] = 'urn:schemas-upnp-org:service:WANIPConnection:1'
+        igd['desc_url'] = None
+    with pytest.raises(ValueError, match="expected an IGD with four string fields"):
+        door.parse_upnp_discovery_result(json.dumps(igd))
+
+
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('source_ip', '0.0.0.0'),
+        ('public_ip', '::'),
+    ],
+)
+def test_upnp_rejects_invalid_address(igd, field, value):
+    igd[field] = value
     with pytest.raises(ValueError):
         door.parse_upnp_discovery_result(json.dumps(igd))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('xml_bytes', [25000, 1_048_576])
-async def test_upnp_task_stores_complete_description(database, monkeypatch, igd, xml_bytes):
+@pytest.mark.parametrize('xml_bytes', [25000, 1024 * 1024 + 1])
+async def test_upnp_task_stores_complete_description(database, report_upnp, igd, xml_bytes):
     padding = 'x' * (xml_bytes - len(igd['descr_xml'].encode('utf-8')))
     igd['descr_xml'] = igd['descr_xml'].replace('Routér', 'Routér' + padding)
-    output = json.dumps(igd)
-    task_id = db.enqueue_task(2, 'discover_upnp')
-    assert db.next_task(2).id == task_id
-
-    async def verify_request(**kwargs):
-        return {'params': {'subd': 'test', 'task_id': str(task_id), 'task_method': 'discover_upnp'}}
-
-    monkeypatch.setattr(api, 'verify_signed_request', verify_request)
-    result = await api.task_result(
-        Request({'type': 'http', 'client': ('192.0.2.2', 1234)}),
-        subd='test',
-        task_id=str(task_id),
-        task_method='discover_upnp',
-        ok=True,
-        output=output,
-    )
-    assert result.status == 'ok'
+    task_id = assign_discovery()
+    await report_upnp(task_id, json.dumps(igd))
     assert db.get_task(task_id).status == db.BaseTaskStatus.DONE
     with Session(database) as session:
-        base = session.get(db.Base, 2)
-        assert base.upnp['descr_xml'] == igd['descr_xml']
-        assert base.upnp['status'] == 'succeeded'
-        assert set(base.upnp) == {
-            'updated',
-            'status',
-            'descr_xml',
-            'desc_url',
-            'source_ip',
-            'public_ip',
-        }
-        assert base.upnp['desc_url'] == igd['desc_url']
+        record = session.get(db.Base, 2).upnp.copy()
+    assert record.pop('updated')
+    assert record == {'status': 'succeeded', **igd}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'desc_url,descr_xml',
+    [('', ' \r\n'), ('not a URL', 'not XML'), ('http://router.example/root.xml', '<root/>')],
+)
+async def test_upnp_task_preserves_unvalidated_description(
+    database, report_upnp, igd, desc_url, descr_xml
+):
+    igd.update(desc_url=desc_url, descr_xml=descr_xml)
+    task_id = assign_discovery()
+    await report_upnp(task_id, json.dumps(igd))
+    assert db.get_task(task_id).status == db.BaseTaskStatus.DONE
+    with Session(database) as session:
+        record = session.get(db.Base, 2).upnp
+    assert record['status'] == 'succeeded'
+    assert record['desc_url'] == desc_url
+    assert record['descr_xml'] == descr_xml
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'output,ok,status',
     [('null', True, 'unavailable'), ('discovery failed', False, 'failed'), ('{}', True, 'failed')],
 )
-def test_upnp_recheck_clears_description(database, igd, output, ok, status):
+async def test_upnp_recheck_clears_description(database, report_upnp, igd, output, ok, status):
     with db.base_by_subd('test') as base:
-        door.UpnpDiscoveryTaskResult(json.dumps(igd), True).finish(base)
-    with db.base_by_subd('test') as base:
-        door.UpnpDiscoveryTaskResult(output, ok).finish(base)
+        base.upnp = door.upnp_discovery_record('succeeded', igd)
+    task_id = assign_discovery()
+    await report_upnp(task_id, output, ok)
+    expected = db.BaseTaskStatus.FAILED if status == 'failed' else db.BaseTaskStatus.DONE
+    assert db.get_task(task_id).status == expected
     with Session(database) as session:
         base = session.get(db.Base, 2)
         assert base.upnp['descr_xml'] == ''
@@ -120,7 +150,7 @@ def test_upnp_recheck_clears_description(database, igd, output, ok, status):
 @pytest.mark.parametrize('failure', ['queue', 'timeout', 'older_timeout'])
 def test_upnp_discovery_failure_clears_only_current_description(database, igd, failure):
     with db.base_by_subd('test') as base:
-        door.UpnpDiscoveryTaskResult(json.dumps(igd), True).finish(base)
+        base.upnp = door.upnp_discovery_record('succeeded', igd)
     if failure == 'queue':
         door.record_upnp_discovery_failure(2)
     else:
@@ -136,3 +166,42 @@ def test_upnp_discovery_failure_clears_only_current_description(database, igd, f
         else:
             assert base.upnp['descr_xml'] == ''
             assert base.upnp['status'] == 'failed'
+
+
+@pytest.mark.asyncio
+async def test_late_upnp_results_and_retries(database, report_upnp, igd):
+    older = assign_discovery()
+    assert door.timeout_upnp_discovery(older, 2)
+    latest = assign_discovery()
+    assert door.timeout_upnp_discovery(latest, 2)
+
+    await report_upnp(latest, json.dumps(igd))  # latest discovery can recover after timeout
+    with Session(database) as session:
+        saved = session.get(db.Base, 2).upnp
+    assert saved['status'] == 'succeeded' and saved['descr_xml'] == igd['descr_xml']
+
+    await report_upnp(older, 'null')  # late success on an older task
+    await report_upnp(latest, 'null')  # already completed
+    assert db.get_task(older).status == db.get_task(latest).status == db.BaseTaskStatus.DONE
+    with Session(database) as session:
+        assert session.get(db.Base, 2).upnp == saved
+
+
+@pytest.mark.asyncio
+async def test_upnp_task_remains_assigned_if_record_write_fails(database, report_upnp, igd):
+    task_id = assign_discovery()
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER fail_upnp BEFORE UPDATE OF upnp ON base "
+            "BEGIN SELECT RAISE(ABORT, 'UPnP write failed'); END"
+        )
+    with pytest.raises(IntegrityError, match='UPnP write failed'):
+        await report_upnp(task_id, json.dumps(igd))
+    assert db.get_task(task_id).status == db.BaseTaskStatus.ASSIGNED
+
+    with database.begin() as conn:
+        conn.exec_driver_sql('DROP TRIGGER fail_upnp')
+    await report_upnp(task_id, json.dumps(igd))
+    assert db.get_task(task_id).status == db.BaseTaskStatus.DONE
+    with Session(database) as session:
+        assert session.get(db.Base, 2).upnp['descr_xml'] == igd['descr_xml']

@@ -176,7 +176,6 @@ async def preserve_rpc_error_context(context):
 
 
 jsonrpc_entrypoint = BitBurrowEntrypoint(jsonrpc_route, middlewares=[preserve_rpc_error_context])
-task_result_processors = {'discover_upnp': door.UpnpDiscoveryTaskResult}
 
 
 class BaseResult(BaseModel):
@@ -544,32 +543,24 @@ async def task_result(
                 raise Berror("B43120 task_id mismatch")
             if params.get('task_method') != task_method:
                 raise Berror("B68410 task_method mismatch")
-            max_output_len = 2 * 1_048_576 + 20_000  # 1 MiB descr XML, JSON escaped + other fields
+            is_upnp_discovery = task_method == 'discover_upnp'
+            max_descr_xml = 2 * 1024 * 1024  # 1 MiB max XML, allow for some JSON expansion
+            max_output_len = (max_descr_xml if is_upnp_discovery else 0) + 20000  # other components
             if len(output) > max_output_len:
                 raise Berror(f"B32614 {task_method} too large: {len(output)} > {max_output_len}")
-            processor_class = task_result_processors.get(task_method)
-            processor = processor_class(output, ok) if processor_class else None
-            if processor:
-                ok = processor.ok
-                output = processor.output
+
+            upnp_record = None
+            if is_upnp_discovery:
+                upnp_record, output = door.process_upnp_discovery_result(output, ok)
+                ok = upnp_record['status'] != 'failed'
             status = db.BaseTaskStatus.DONE if ok else db.BaseTaskStatus.FAILED
             try:
-                newly_finished = db.finish_task_result(
-                    int(task_id), status, base_id=base.id, method=task_method
-                )
+                task_number = int(task_id)
             except ValueError:
                 raise Berror(f"B72809 invalid task_id: {task_id}")
-            if processor and newly_finished:
-                latest = (
-                    door.get_upnp_discovery_task(base.id)
-                    if task_method == 'discover_upnp'
-                    else None
-                )
-                # a timed-out query must not overwrite the result of a newer query
-                if task_method != 'discover_upnp' or (
-                    latest is not None and latest.id == int(task_id)
-                ):
-                    processor.finish(base)
+            newly_finished = db.finish_task_result(
+                task_number, status, base_id=base.id, method=task_method, upnp_record=upnp_record
+            )
             status = 'succeeded' if ok else 'failed'
             e = f"B35214 finished task {task_id} {task_method} {status}: {repr(output[:100])}"
             if ok or (task_method == 'rce' and output.startswith('RCE exited with status ')):
@@ -580,12 +571,12 @@ async def task_result(
             logger.warning(f"{e} (base {subd} at {ip})")
             raise BaseError("B34089 invalid task_result request")
         # base.telemetry = ...
-    if task_method == 'discover_upnp' and newly_finished:
-        door.on_upnp_discovery_finished(int(task_id), base.id)
+    if is_upnp_discovery and newly_finished:
+        door.on_upnp_discovery_finished(task_number, base.id)
     if task_method == 'rce' and newly_finished:
         await util.write_to_pipe(
-            int(task_id),
-            util.pipe_path(subd, db.get_task(task_id).args['sequence_id']),
+            task_number,
+            util.pipe_path(subd, db.get_task(task_number).args['sequence_id']),
             output if ok else f"B08552 task failed: {repr(output[:100])}",
         )
     return BaseResult(subd=subd, status='ok')
