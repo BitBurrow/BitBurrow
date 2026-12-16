@@ -421,7 +421,7 @@ class Platform(enum.StrEnum):
 
 any_platform = (Platform.INIT, Platform.SYSTEMD, Platform.WINDOWS, Platform.MACOS)
 default_xver = '0000000-aaaa'
-oldest_compatible_base_epoch = 32  # post-migration
+oldest_compatible_base_epoch = 33  # update base UPnP discovery reporting
 update_timeout = TimeDelta(minutes=20)
 
 
