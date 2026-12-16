@@ -1073,9 +1073,7 @@ local internal_config_keys = {  -- reserved keys
     rce_sequence_id = true,
     pending_task_id = true,
     pending_update_target = true,
-    wg_conf = true,
-    wg_enabled = true,
-    wg_ipv6_policy = true,
+    wg = true,
 }
 
 local function valid_config_key(key)
@@ -1102,34 +1100,6 @@ local function config_value_error(key, value)
     return nil
 end
 
-local function read_base_config()
-    local handle, problem, errno = io.open(base_config_path, 'r')
-    if not handle then
-        if errno == 2 then return {} end  -- fresh install; settings passed via HUBCONF env var
-        return nil, "B53281 cannot open " .. base_config_path .. " (" .. tostring(problem) .. ")"
-    end
-    local text, read_error = handle:read('*a')
-    local close_ok, close_error = handle:close()
-    if text == nil then
-        return nil, "B21408 cannot read " .. base_config_path .. " (" .. tostring(read_error) .. ")"
-    end
-    if close_ok == nil then
-        return nil, "B40316 cannot close " .. base_config_path .. " (" .. tostring(close_error) .. ")"
-    end
-    local values = decode_json(text)
-    if not json_container(values, 'object') then
-        return nil, "B82637 expected a JSON object in " .. base_config_path
-    end
-    for key, value in pairs(values) do
-        if not valid_config_key(key) or config_value_error(key, value)
-                or (internal_config_keys[key] and type(value) ~= 'string') then
-            return nil, "B15724 invalid config field in " .. base_config_path
-                    .. ': ' .. displayable(tostring(key), 80)
-        end
-    end
-    return values
-end
-
 local function save_base_config(values)
     local keys = {}
     for key in pairs(values) do keys[#keys + 1] = key end
@@ -1154,6 +1124,59 @@ local function save_base_config(values)
     end
     log_debug("saved JSON to " .. base_config_path)
     return true
+end
+
+local validate_wg_conf  -- defined with the WireGuard helpers below
+
+local function migrate_base_config(values)
+    -- Return true if changed, false if current, or nil and an error on failure.
+    if values.wg ~= nil or values.wg_enabled == nil then return false end  -- already migrated
+    local wg = setmetatable({}, {__jsontype = 'object'})  -- encode disabled state as {}, not []
+    if values.wg_enabled == '1' then
+        local conf = decode_json(values.wg_conf, 262144, 12)
+        local settings, problem = validate_wg_conf(conf)
+        if not settings then return nil, problem end
+        wg[conf.Interface.Name] = conf
+    elseif values.wg_enabled ~= '0' then
+        return nil, "B55102 invalid wg_enabled"
+    end
+    values.wg = wg
+    values.wg_conf, values.wg_enabled, values.wg_ipv6_policy = nil, nil, nil
+    return true
+end
+
+local function read_base_config(save_migration)
+    local handle, problem, errno = io.open(base_config_path, 'r')
+    if not handle then
+        if errno == 2 then return {} end  -- fresh install; settings passed via HUBCONF env var
+        return nil, "B53281 cannot open " .. base_config_path .. " (" .. tostring(problem) .. ")"
+    end
+    local text, read_error = handle:read('*a')
+    local close_ok, close_error = handle:close()
+    if text == nil then
+        return nil, "B21408 cannot read " .. base_config_path .. " (" .. tostring(read_error) .. ")"
+    end
+    if close_ok == nil then
+        return nil, "B40316 cannot close " .. base_config_path .. " (" .. tostring(close_error) .. ")"
+    end
+    local values = decode_json(text)
+    if not json_container(values, 'object') then
+        return nil, "B82637 expected a JSON object in " .. base_config_path
+    end
+    local changed, err = migrate_base_config(values)
+    if changed == nil then return nil, "B55103 cannot migrate " .. base_config_path .. ": " .. err end
+    for key, value in pairs(values) do
+        if not valid_config_key(key) or config_value_error(key, value)
+                or (key == 'wg' and not json_container(value, 'object'))
+                or (key ~= 'wg' and internal_config_keys[key] and type(value) ~= 'string') then
+            return nil, "B15724 invalid config field in " .. base_config_path
+                    .. ': ' .. displayable(tostring(key), 80)
+        end
+    end
+    if changed and save_migration and not save_base_config(values) then
+        return nil, "B68551 cannot save migrated " .. base_config_path
+    end
+    return values
 end
 
 local function set_base_config(task_args)
@@ -1274,17 +1297,10 @@ local function valid_xver(value)
     return type(value) == 'string' and #value >= 12 and value:sub(8, 8) == '-'
             and value:match('^[0-9a-z]+%-[0-9a-z]+$')
 end
-if cli_verb == 'install' or cli_verb == 'daemonize' or cli_verb == 'version' then
-    if cli_verb ~= 'version' then
-        local problem
-        base_config, problem = read_base_config()
-        if not base_config then fail_early(problem) end
-    end
-    if cli_verb ~= 'install' then
-        file_xver = basename(running_dir)
-        install_dir = dirname(running_dir)
-        if not valid_xver(file_xver) then fail_early("B62917 cannot determine executing xver") end
-    end
+if cli_verb == 'daemonize' or cli_verb == 'version' then
+    file_xver = basename(running_dir)
+    install_dir = dirname(running_dir)
+    if not valid_xver(file_xver) then fail_early("B62917 cannot determine executing xver") end
 end
 if cli_verb == nil then
     log_error("a verb is required")
@@ -2103,7 +2119,7 @@ end
 local enable_wg, request_wg_config, restore_wg
 
 do
-    local wg_status = nil
+    local wg_status = {}  -- last logged status by interface name
     local function integer(value, minimum, maximum)
         if type(value) ~= 'number' and type(value) ~= 'string' then return nil end
         if not tostring(value):match('^%d+$') then return nil end
@@ -2192,8 +2208,7 @@ do
         -- get_conf() supplies a public IP; numeric endpoints avoid DNS blocking HTTPS work
         return ip_words(address) == wanted_family and #port <= 5 and integer(port, 1, 65535)
     end
-    local function validate_conf(text)
-        local conf = decode_json(text, 262144, 12)
+    validate_wg_conf = function(conf)
         if not json_container(conf, 'object') or not json_container(conf.Interface, 'object')
                 or not json_container(conf.Peers, 'array') then
             return nil, "B37080 invalid WireGuard configuration object"
@@ -2207,9 +2222,9 @@ do
         if intf.PrivateKey ~= nil and intf.PrivateKey ~= json.null then
             return nil, "B27754 WireGuard private keys must remain local"
         end
+        intf.PrivateKey = nil  -- legacy key
         local fields = {
             Name = true,
-            PrivateKey = true,
             Address = true,
             ListenPort = true,
             MTU = true,
@@ -2227,6 +2242,8 @@ do
                 or (intf.ListenPort ~= nil and not integer(intf.ListenPort, 0, 65535)) then
             return nil, "B42267 invalid WireGuard interface settings"
         end
+        local problem = config_value_error('wg', conf)
+        if problem then return nil, problem end
         local ipv4, ipv6 = false, false
         for _, address in ipairs(addresses) do
             if address.family == 4 then ipv4 = true else ipv6 = true end
@@ -2273,7 +2290,7 @@ do
             ipv4_keys[peer.PublicKey] = table.concat(peer_ipv4, ',')
         end
         -- table and DNS fields are metadata here; no policy routing changes
-        return conf, {
+        return {
             addresses = addresses,
             routes = routes,
             keys = keys,
@@ -2283,31 +2300,19 @@ do
             mark = mark
         }
     end
-    enable_wg = function(text)
-        if platform ~= 'init' and platform ~= 'sysd' then
-            return nil, "B85937 WireGuard activation requires Linux"
+    local function same_config(a, b)
+        -- compare decoded values so JSON object ordering never causes an extra flash write
+        if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
+        if json_container(a, 'array') ~= json_container(b, 'array') then return false end
+        for key, value in pairs(a) do
+            if not same_config(value, b[key]) then return false end
         end
-        local conf, settings = validate_conf(text)
-        if not conf then return nil, settings end
-        -- stable ordering avoids rewriting base.conf solely because table iteration order changed
-        local saved_json = json.encode(conf, {
-            keyorder = {
-                'Interface', 'Peers', 'Name', 'PrivateKey', 'Address', 'ListenPort', 'MTU',
-                'FwMark', 'Table', 'DNS', 'PublicKey', 'AllowedIPs', 'Endpoint', 'PersistentKeepalive',
-            }
-        })
-        if base_config.wg_conf ~= saved_json or base_config.wg_enabled ~= '1'
-                or base_config.wg_ipv6_policy ~= 'optional' then
-            local updated = copy_table(base_config)
-            updated.wg_conf, updated.wg_enabled = saved_json, '1'
-            updated.wg_ipv6_policy = 'optional'
-            -- persist desired state first, so an interrupted apply can resume after restart;
-            -- keep IPv6 in the saved JSON; availability is checked again on every restore
-            if not save_base_config(updated) then
-                return nil, "B39841 cannot save WireGuard settings"
-            end
-            base_config = updated
+        for key in pairs(b) do
+            if a[key] == nil then return false end
         end
+        return true
+    end
+    local function apply_wg(conf, settings)
         -- restoration never installs packages or regenerates a missing private key
         if not run_command('command -v ip', true, true) then return nil, "B71149 'ip' not found" end
         if not run_command('command -v wg', true, true) then return nil, "B67793 'wg' not found" end
@@ -2414,7 +2419,8 @@ do
             configure_family(4)
         end)
         if not ok then
-            wg_status = nil; return nil, problem
+            wg_status[conf.Interface.Name] = nil
+            return nil, problem
         end
         -- IPv4 is now configured and up; respect the interface's IPv6 setting, without changing
         -- global/default/LAN/WAN sysctls; the value of all.disable_ipv6 is not a capability test
@@ -2461,15 +2467,31 @@ do
         else
             status = status .. ", IPv6 not requested"
         end
-        if status ~= wg_status then
+        if status ~= wg_status[conf.Interface.Name] then
             if ipv6_problem and (settings.ipv6 or ipv6_inspected) then
                 log_warning(status)
             else
                 log_info(status)
             end
         end
-        wg_status = status
+        wg_status[conf.Interface.Name] = status
         return true, status
+    end
+    enable_wg = function(conf)
+        local settings, problem = validate_wg_conf(conf)
+        if not settings then return nil, problem end
+        local name, wg = conf.Interface.Name, base_config.wg or {}
+        if not same_config(wg[name], conf) then
+            -- Save first so an interrupted apply resumes on restart.
+            local updated = copy_table(base_config)
+            updated.wg = copy_table(wg)
+            updated.wg[name] = conf
+            if not save_base_config(updated) then
+                return nil, "B39841 cannot save WireGuard settings"
+            end
+            base_config = updated
+        end
+        return apply_wg(conf, settings)
     end
     request_wg_config = function()
         if not ensure_wg_keys() or not install_one_of('ip-full iproute2 iproute', 'ip') then
@@ -2488,13 +2510,23 @@ do
                 or not json_container(result.task_args, 'object') then
             return nil, "B57314 invalid wg API response"
         end
-        return json.encode(result.task_args)
+        return result.task_args
+    end
+    local function restore_one(name, conf)
+        local settings, problem = validate_wg_conf(conf)
+        if not settings then return nil, problem end
+        if name ~= conf.Interface.Name then
+            return nil, "B40710 WireGuard key does not match Interface.Name"
+        end
+        return apply_wg(conf, settings)
     end
     restore_wg = function()
-        if base_config.wg_enabled ~= '1' then return end
-        local call_ok, ok, problem = pcall(enable_wg, base_config.wg_conf)
-        if not call_ok then problem, ok = ok, nil end
-        if not ok then log_error(tostring(problem)) end
+        -- Isolate failures so the other interfaces and the hub connection can still start.
+        for name, conf in pairs(base_config.wg or {}) do
+            local call_ok, ok, problem = pcall(restore_one, name, conf)
+            if not call_ok then problem, ok = ok, nil end
+            if not ok then log_error(tostring(problem) .. " (" .. displayable(name, 80) .. ")") end
+        end
     end
 end
 
@@ -2827,9 +2859,9 @@ local function handle_task(task_id, task_method, task_args)
         return set_base_config(task_args)
     end
     if task_method == 'enable_wg' then
-        local wg_conf, problem = request_wg_config()
-        if not wg_conf then return false, problem end
-        return enable_wg(wg_conf)
+        local conf, problem = request_wg_config()
+        if not conf then return false, problem end
+        return enable_wg(conf)
     end
     if task_method == 'rce' then
         return rce(task_args)
@@ -2979,6 +3011,16 @@ if cli_verb == 'delete-adopt5c-code' then  -- internal; invoked under the rc.loc
     local result = delete_adopt5c_code('/etc/rc.local')
     close_log()
     os.exit(result == nil and 1 or 0)
+end
+do
+    -- both verbs validate the configuration; only the daemon holds the service lock
+    local problem
+    base_config, problem = read_base_config(cli_verb == 'daemonize')
+    if not base_config then
+        log_error(problem)
+        close_log()
+        os.exit(1)
+    end
 end
 if cli_verb == 'install' then
     if not set_sleep_method() then
