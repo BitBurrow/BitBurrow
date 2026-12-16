@@ -843,6 +843,11 @@ def next_task(base_id: int, unstale: bool = True) -> BaseTask | None:
         return task
 
 
+def set_base_config(base_id: int, key: str, value: str | int | list | dict) -> int:
+    """Queue a persistent setting and return the task ID. The hub retains the value in task.args."""
+    return enqueue_task(base_id, 'set_base_config', {'key': key, 'value': value})
+
+
 def enqueue_task(
     base_id: int,
     method: str,

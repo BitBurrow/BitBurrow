@@ -437,10 +437,10 @@ local function display_text_file(path)
     return displayable(read_text_file(path, true, false))
 end
 
-local function write_text_file(path, content, mode)
+local function write_text_file(path, content, mode, skip_logging)
     -- return true iff successful
     log_debug("writing " .. tostring(#content) .. " bytes to: " .. path)
-    log_debug("--data: " .. displayable(content, 60))
+    if not skip_logging then log_debug("--data: " .. displayable(content, 60)) end
     local handle = io.open(path, 'w')
     if not handle then
         log_error("B38727 cannot write file: " .. path)
@@ -1069,6 +1069,39 @@ local function run_tests()
     return t1
 end
 
+local internal_config_keys = {  -- reserved keys
+    rce_sequence_id = true,
+    pending_task_id = true,
+    pending_update_target = true,
+    wg_conf = true,
+    wg_enabled = true,
+    wg_ipv6_policy = true,
+}
+
+local function valid_config_key(key)
+    return type(key) == 'string' and key:match('^[a-z][a-z0-9_]*$')
+end
+
+local function config_value_error(key, value)
+    if type(value) == 'string' then return nil end
+    if type(value) == 'number' then
+        -- dkjson interprets a numeric 'n' as an array length.
+        if key == 'n' then return "B85785 base.conf field 'n' cannot be numeric" end
+        if value < -2147483648 or value > 2147483647 or value % 1 ~= 0 then
+            return "B85786 base.conf numbers must be signed 32-bit integers"
+        end
+        return nil
+    end
+    if not json_container(value, 'array') and not json_container(value, 'object') then
+        return "B85778 invalid base.conf value"
+    end
+    for child_key, child in pairs(value) do
+        local problem = config_value_error(child_key, child)
+        if problem then return problem end
+    end
+    return nil
+end
+
 local function read_base_config()
     local handle, problem, errno = io.open(base_config_path, 'r')
     if not handle then
@@ -1088,8 +1121,10 @@ local function read_base_config()
         return nil, "B82637 expected a JSON object in " .. base_config_path
     end
     for key, value in pairs(values) do
-        if not key:match('^[a-z][a-z0-9_]*$') or type(value) ~= 'string' then
-            return nil, "B15724 invalid config field in " .. base_config_path .. ': ' .. displayable(key, 80)
+        if not valid_config_key(key) or config_value_error(key, value)
+                or (internal_config_keys[key] and type(value) ~= 'string') then
+            return nil, "B15724 invalid config field in " .. base_config_path
+                    .. ': ' .. displayable(tostring(key), 80)
         end
     end
     return values
@@ -1107,7 +1142,7 @@ local function save_base_config(values)
     end
     local temp_path = make_temp_path(config_dir)
     if not temp_path then return nil end
-    if not write_text_file(temp_path, text_data .. '\n', '0600') then
+    if not write_text_file(temp_path, text_data .. '\n', '0600', true) then
         remove_path(temp_path)
         return nil
     end
@@ -1119,6 +1154,20 @@ local function save_base_config(values)
     end
     log_debug("saved JSON to " .. base_config_path)
     return true
+end
+
+local function set_base_config(task_args)
+    local key = json_container(task_args, 'object') and task_args.key
+    if not valid_config_key(key) then return false, "B85776 invalid base.conf key" end
+    if internal_config_keys[key] then return false, "B85777 reserved base.conf key" end
+    local value = task_args.value
+    local problem = config_value_error(key, value)
+    if problem then return false, problem end
+    local updated = copy_table(base_config)
+    updated[key] = value
+    if not save_base_config(updated) then return false, "B85779 cannot save base.conf" end
+    base_config = updated
+    return true, 'ok'
 end
 
 local function clear_pending_task_result()
@@ -1983,7 +2032,6 @@ local function send_signed_jsonrpc(request_body)
         if not curl_output then break end
         local response_body = read_text_file(response_path, true)
         if not response_body then break end
-        log_debug("ping response body: " .. displayable(response_body, 300))
         -- enable to debug signature issues (search: tag_rfc9421_signature_debug):
         -- if response_body:match('"error"%s*:') ~= nil then
         --     log_error("B05156 signature_base='" .. displayable(signature_base, 900) .. "'")
@@ -2775,6 +2823,9 @@ local function handle_task(task_id, task_method, task_args)
     if task_method == 'no_op' then
         return true, 'ok'
     end
+    if task_method == 'set_base_config' then
+        return set_base_config(task_args)
+    end
     if task_method == 'enable_wg' then
         local wg_conf, problem = request_wg_config()
         if not wg_conf then return false, problem end
@@ -2856,8 +2907,10 @@ local function do_ping(on_authenticated)
     if not request_body then return nil end
     local response_body = send_signed_jsonrpc(request_body)
     if not response_body then return nil end
-    log_debug("ping response body: " .. displayable(response_body, 300))
     local result = jsonrpc_result(response_body)
+    if not result or result.task_method ~= 'set_base_config' then
+        log_debug("ping response body: " .. displayable(response_body, 300))
+    end
     if result and result.status == 'ok' then
         if on_authenticated then on_authenticated() end
         cleanup_based_dirs()
